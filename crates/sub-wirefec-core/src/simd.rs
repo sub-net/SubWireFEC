@@ -31,119 +31,29 @@ pub(crate) mod x86 {
     }
     pub(crate) use has;
 
-    #[cfg(feature = "std")]
-    const K_NONE: u8 = 0;
-    const K_GFNI512: u8 = 1;
-    const K_GFNI256: u8 = 2;
-    const K_GFNI128: u8 = 3;
-    const K_AVX2: u8 = 4;
-    const K_SHUFFLE128: u8 = 5;
-    const K_SSE2: u8 = 6;
-
-    #[cfg(feature = "std")]
-    static KERNEL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(K_NONE);
-
-    #[inline(always)]
-    fn detect_kernel() -> u8 {
-        if has!("gfni") {
-            if has!("avx512f") && has!("avx512bw") && has!("avx512vl") {
-                K_GFNI512
-            } else if has!("avx2") {
-                K_GFNI256
-            } else {
-                K_GFNI128
-            }
-        } else if has!("avx2") {
-            K_AVX2
-        } else if has!("ssse3") && has!("sse4.1") {
-            K_SHUFFLE128
-        } else {
-            K_SSE2
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn kernel() -> u8 {
-        #[cfg(feature = "std")]
-        {
-            use core::sync::atomic::Ordering;
-            let cached = KERNEL.load(Ordering::Relaxed);
-            if cached != K_NONE {
-                return cached;
-            }
-            let selected = detect_kernel();
-            KERNEL.store(selected, Ordering::Relaxed);
-            selected
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            detect_kernel()
-        }
-    }
-
-    #[inline(always)]
     pub(super) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
-        transform_with::<ADD>(kernel(), dst, c, src)
-    }
-
-    #[inline(always)]
-    pub(super) fn transform_with<const ADD: bool>(
-        selected: u8,
-        dst: &mut [u8],
-        c: u8,
-        src: Option<&[u8]>,
-    ) -> bool {
-        // SAFETY: `selected` is a detected kernel ID. The kernels operate on
-        // complete unaligned chunks of disjoint slices or in place. Short GFNI
-        // and AVX2 rows stay on a 128-bit kernel.
+        // SAFETY: each call checks all required CPU features. The kernels
+        // operate on complete unaligned chunks of disjoint slices or in place.
         unsafe {
-            // Keep the AVX-512 and AVX2 host paths on direct kernel calls.
-            // LLVM otherwise turns the dense kernel IDs into an indirect jump
-            // table, and `dispatch_rest` is `inline(never)`.
-            if selected == K_GFNI512 {
-                gfni512::<ADD>(dst, c, src);
-            } else if selected == K_AVX2 && dst.len() >= 32 {
-                avx2::<ADD>(dst, c, src);
-            } else {
-                dispatch_rest::<ADD>(selected, dst, c, src);
-            }
-        }
-        true
-    }
-
-    #[inline(never)]
-    pub(super) unsafe fn dispatch_rest<const ADD: bool>(
-        selected: u8,
-        dst: &mut [u8],
-        c: u8,
-        src: Option<&[u8]>,
-    ) {
-        // SAFETY: `selected` is a detected kernel ID. Each callee requires
-        // those CPU features and the same slice invariants as `transform`.
-        unsafe {
-            if selected == K_AVX2 {
-                // `transform_with` already sent `len >= 32` rows to `avx2`.
-                // This path only sees short AVX2 rows, which stay on 128 bits.
-                if has!("ssse3") && has!("sse4.1") {
-                    shuffle128::<ADD>(dst, c, src);
+            if has!("gfni") {
+                if has!("avx512f") && has!("avx512bw") && has!("avx512vl") {
+                    gfni512::<ADD>(dst, c, src);
                 } else {
-                    sse2::<ADD>(dst, c, src);
+                    gfni128::<ADD>(dst, c, src);
                 }
-            } else if selected == K_GFNI256 && dst.len() >= 32 {
-                gfni256::<ADD>(dst, c, src);
-            } else if selected == K_GFNI256 || selected == K_GFNI128 {
-                gfni128::<ADD>(dst, c, src);
-            } else if selected == K_SHUFFLE128 && has!("ssse3") && has!("sse4.1") {
+            } else if has!("avx2") && dst.len() >= 32 {
+                avx2::<ADD>(dst, c, src);
+            } else if has!("ssse3") && has!("sse4.1") {
                 shuffle128::<ADD>(dst, c, src);
             } else {
                 sse2::<ADD>(dst, c, src);
             }
         }
+        true
     }
 
-    #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
-    pub(super) unsafe fn gfni512<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    unsafe fn gfni512<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let matrix = _mm512_set1_epi64(MATRICES[c as usize] as i64);
         assert!(src.is_none_or(|s| s.len() >= dst.len()));
         // SAFETY: dispatch established AVX-512F/BW/VL and GFNI. For each
@@ -201,21 +111,6 @@ pub(crate) mod x86 {
         }};
     }
 
-    #[target_feature(enable = "gfni,avx2")]
-    unsafe fn gfni256<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
-        let m = _mm256_set1_epi64x(MATRICES[c as usize] as i64);
-        rows!(
-            dst,
-            src,
-            c,
-            32,
-            _mm256_loadu_si256,
-            _mm256_storeu_si256,
-            _mm256_xor_si256,
-            |x| _mm256_gf2p8affine_epi64_epi8::<0>(x, m)
-        );
-    }
-
     #[target_feature(enable = "gfni")]
     unsafe fn gfni128<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let m = _mm_set1_epi64x(MATRICES[c as usize] as i64);
@@ -231,9 +126,8 @@ pub(crate) mod x86 {
         );
     }
 
-    #[inline(never)]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    unsafe fn avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let (lo, hi) = &LUTS[c as usize];
         // SAFETY: AVX2 checked by dispatch. Read-only 16-byte tables are
         // separate from the destination and loadu has no alignment requirement.
@@ -244,62 +138,23 @@ pub(crate) mod x86 {
             )
         };
         let mask = _mm256_set1_epi8(15);
-        assert!(src.is_none_or(|s| s.len() >= dst.len()));
-        // One 32-byte AVX2 shuffle step. The 128-byte loop repeats this four
-        // times so the out-of-line kernel keeps a 128 B/iter stride.
-        macro_rules! avx2_step {
-            ($dp:expr, $sp:expr, $off:expr) => {{
-                // SAFETY: each target_feature caller is dispatched above. The
-                // loop bounds both unaligned vectors. The optional source is
-                // disjoint, otherwise the load precedes the in-place store.
-                unsafe {
-                    let d = $dp.add($off);
-                    let x = _mm256_loadu_si256($sp.add($off).cast());
-                    let mut y = _mm256_xor_si256(
-                        _mm256_shuffle_epi8(l, _mm256_and_si256(x, mask)),
-                        _mm256_shuffle_epi8(h, _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask)),
-                    );
-                    if ADD {
-                        y = _mm256_xor_si256(y, _mm256_loadu_si256(d.cast()));
-                    }
-                    _mm256_storeu_si256(d.cast(), y);
-                }
-            }};
-        }
-        let mut i = 0;
-        let dp = dst.as_mut_ptr();
-        if let Some(src) = src {
-            let sp = src.as_ptr();
-            while i + 128 <= dst.len() {
-                avx2_step!(dp, sp, i);
-                avx2_step!(dp, sp, i + 32);
-                avx2_step!(dp, sp, i + 64);
-                avx2_step!(dp, sp, i + 96);
-                i += 128;
-            }
-            while i + 32 <= dst.len() {
-                avx2_step!(dp, sp, i);
-                i += 32;
-            }
-            scalar::<ADD>(&mut dst[i..], c, Some(&src[i..]));
-        } else {
-            while i + 128 <= dst.len() {
-                avx2_step!(dp, dp.cast_const(), i);
-                avx2_step!(dp, dp.cast_const(), i + 32);
-                avx2_step!(dp, dp.cast_const(), i + 64);
-                avx2_step!(dp, dp.cast_const(), i + 96);
-                i += 128;
-            }
-            while i + 32 <= dst.len() {
-                avx2_step!(dp, dp.cast_const(), i);
-                i += 32;
-            }
-            scalar::<ADD>(&mut dst[i..], c, None);
-        }
+        rows!(
+            dst,
+            src,
+            c,
+            32,
+            _mm256_loadu_si256,
+            _mm256_storeu_si256,
+            _mm256_xor_si256,
+            |x| _mm256_xor_si256(
+                _mm256_shuffle_epi8(l, _mm256_and_si256(x, mask)),
+                _mm256_shuffle_epi8(h, _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask))
+            )
+        );
     }
 
     #[target_feature(enable = "ssse3,sse4.1")]
-    pub(super) unsafe fn shuffle128<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    unsafe fn shuffle128<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let (lo, hi) = &LUTS[c as usize];
         // SAFETY: SSSE3/SSE4.1 checked by dispatch. Both read-only tables are
         // 16 bytes, disjoint from dst and loaded without alignment requirements.
@@ -326,7 +181,7 @@ pub(crate) mod x86 {
     }
 
     #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn sse2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    unsafe fn sse2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         // Without PSHUFB, multiply 16 lanes by repeated doubling modulo 0x11d.
         let zero = _mm_setzero_si128();
         let poly = _mm_set1_epi8(0x1d);
@@ -388,7 +243,6 @@ pub(crate) mod x86 {
             check!(shuffle128, has!("ssse3") && has!("sse4.1"));
             check!(avx2, has!("avx2"));
             check!(gfni128, has!("gfni"));
-            check!(gfni256, has!("gfni") && has!("avx2"));
             check!(
                 gfni512,
                 has!("gfni") && has!("avx512f") && has!("avx512bw") && has!("avx512vl")
@@ -397,100 +251,8 @@ pub(crate) mod x86 {
     }
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[inline(always)]
-pub(crate) fn kernel_id() -> u8 {
-    x86::kernel()
-}
-
-/// Detected GFNI 512-bit kernel. Codec loops specialize on this ID once.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(crate) const KERNEL_GFNI512: u8 = 1;
-/// Detected AVX2 shuffle kernel. Codec loops specialize on this ID once.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(crate) const KERNEL_AVX2: u8 = 4;
-
-/// Apply the GFNI 512-bit kernel. The caller must have selected `KERNEL_GFNI512`.
-///
-/// # Safety
-///
-/// The CPU must support AVX-512F/BW/VL and GFNI. Slices must match `gfni512`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[inline(always)]
-pub(crate) unsafe fn rows_gfni512<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
-    // SAFETY: the caller selected the GFNI 512-bit kernel and holds the same
-    // slice invariants as `transform`.
-    unsafe { x86::gfni512::<ADD>(dst, c, src) }
-}
-
-/// Apply the AVX2 kernel. The caller must have selected `KERNEL_AVX2` and `len >= 32`.
-///
-/// # Safety
-///
-/// The CPU must support AVX2. Slices must match `avx2`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[inline(always)]
-pub(crate) unsafe fn rows_avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
-    // SAFETY: the caller selected AVX2, `dst.len() >= 32`, and holds the same
-    // slice invariants as `transform`.
-    unsafe { x86::avx2::<ADD>(dst, c, src) }
-}
-
-/// Apply the 128-bit kernel used by short AVX2 rows.
-///
-/// # Safety
-///
-/// The CPU must support AVX2. `dst.len() < 32`. Slices must match `transform`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[inline(always)]
-pub(crate) unsafe fn rows_avx2_short<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
-    // SAFETY: the caller selected AVX2 and holds the same slice invariants as
-    // `transform`. Short rows stay on SSSE3/SSE4.1 or SSE2.
-    unsafe {
-        if x86::has!("ssse3") && x86::has!("sse4.1") {
-            x86::shuffle128::<ADD>(dst, c, src);
-        } else {
-            x86::sse2::<ADD>(dst, c, src);
-        }
-    }
-}
-
-/// Host kernel ID resolved once per codec call.
-#[derive(Clone, Copy)]
-pub(crate) struct ResolvedRows {
-    id: u8,
-}
-
-impl ResolvedRows {
-    #[inline]
-    pub(crate) fn detect() -> Self {
-        Self { id: kernel_id() }
-    }
-
-    #[inline(always)]
-    pub(crate) fn apply<const ADD: bool>(self, dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        {
-            x86::transform_with::<ADD>(self.id, dst, c, src)
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-        {
-            let _ = self.id;
-            transform::<ADD>(dst, c, src)
-        }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
     x86::transform::<ADD>(dst, c, src)
-}
-
-#[cfg(any(
-    all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-pub(crate) fn kernel_id() -> u8 {
-    0
 }
 
 #[cfg(any(
@@ -545,15 +307,6 @@ pub(crate) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8
     }
     crate::gf256::scalar::<ADD>(&mut dst[i..], c, src.map(|s| &s[i..]));
     true
-}
-
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128")
-)))]
-pub(crate) fn kernel_id() -> u8 {
-    0
 }
 
 #[cfg(not(any(

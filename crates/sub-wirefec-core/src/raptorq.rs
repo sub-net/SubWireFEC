@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::error::FecError;
 use crate::format::{MAX_BLOCK_BYTES, MAX_BLOCK_SYMBOLS, MAX_SYMBOL_BYTES};
-use crate::gf256::{gf_inv, GenericOps, RowOps};
+use crate::gf256::{gf256_mul_add_slice, gf_inv, scale};
 use crate::tetrys::nonzero_coeff;
 
 /// Systematic fountain encoder producing arbitrary repair symbols on demand.
@@ -51,45 +51,13 @@ impl<'a> RaptorQEncoder<'a> {
             return Ok(());
         }
         dst.fill(0);
-        dispatch_encode_symbol(self, esi, dst);
+        let mut rng = seed_for_esi(self.k as u32, esi);
+        for src in self.source.chunks(self.symbol_len) {
+            let c = nonzero_coeff(&mut rng);
+            gf256_mul_add_slice(dst, c, src);
+        }
         Ok(())
     }
-}
-
-fn dispatch_encode_symbol(enc: &RaptorQEncoder<'_>, esi: u32, dst: &mut [u8]) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-    {
-        match crate::simd::kernel_id() {
-            crate::simd::KERNEL_GFNI512 => {
-                // SAFETY: detection selected the GFNI 512-bit kernel.
-                unsafe {
-                    gfni512::encode_symbol_with(enc, esi, dst);
-                }
-                return;
-            }
-            crate::simd::KERNEL_AVX2 => {
-                encode_symbol_with(enc, esi, dst, crate::gf256::Avx2Ops);
-                return;
-            }
-            _ => {}
-        }
-    }
-    encode_symbol_with(enc, esi, dst, GenericOps::detect());
-}
-
-#[inline(always)]
-fn encode_symbol_rows<O: RowOps>(enc: &RaptorQEncoder<'_>, esi: u32, dst: &mut [u8], ops: O) {
-    let mut rng = seed_for_esi(enc.k as u32, esi);
-    for src in enc.source.chunks(enc.symbol_len) {
-        let c = nonzero_coeff(&mut rng);
-        ops.mul_add(dst, c, src);
-    }
-}
-
-/// Specialized RaptorQ repair. AVX2 and generic hosts monomorphize this function.
-#[inline(never)]
-fn encode_symbol_with<O: RowOps>(enc: &RaptorQEncoder<'_>, esi: u32, dst: &mut [u8], ops: O) {
-    encode_symbol_rows(enc, esi, dst, ops);
 }
 
 /// Systematic fountain decoder recovering `K` source symbols from any `>= K` independent symbols.
@@ -160,128 +128,56 @@ impl RaptorQDecoder {
 
         // Materialize only enough rows to reach rank r. A flood of redundant
         // repairs must not multiply the work when just one symbol is missing.
-        dispatch_decode(self, exact_len, r)
-    }
-}
-
-fn dispatch_decode(dec: &RaptorQDecoder, exact_len: usize, r: usize) -> Result<Vec<u8>, FecError> {
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-    {
-        match crate::simd::kernel_id() {
-            crate::simd::KERNEL_GFNI512 => {
-                // SAFETY: detection selected the GFNI 512-bit kernel.
-                return unsafe { gfni512::decode_with(dec, exact_len, r) };
-            }
-            crate::simd::KERNEL_AVX2 => {
-                return decode_with(dec, exact_len, r, crate::gf256::Avx2Ops);
-            }
-            _ => {}
-        }
-    }
-    decode_with(dec, exact_len, r, GenericOps::detect())
-}
-
-#[inline(always)]
-fn decode_rows<O: RowOps>(
-    dec: &RaptorQDecoder,
-    exact_len: usize,
-    r: usize,
-    ops: O,
-) -> Result<Vec<u8>, FecError> {
-    let mut mat: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::with_capacity(r);
-    let mut repairs = dec.repairs.iter();
-    for _ in 0..r {
-        loop {
-            let (esi, sym) = repairs.next().ok_or(FecError::NotEnoughSymbols)?;
-            let mut row = Vec::with_capacity(r);
-            let mut b = sym.to_vec();
-            let mut rng = seed_for_esi(dec.k as u32, *esi);
-            for slot in &dec.known {
-                let c = nonzero_coeff(&mut rng);
-                if let Some(known) = slot {
-                    ops.mul_add(&mut b, c, known);
-                } else {
-                    row.push(c);
+        let mut mat: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::with_capacity(r);
+        let mut repairs = self.repairs.iter();
+        for _ in 0..r {
+            loop {
+                let (esi, sym) = repairs.next().ok_or(FecError::NotEnoughSymbols)?;
+                let mut row = Vec::with_capacity(r);
+                let mut b = sym.to_vec();
+                let mut rng = seed_for_esi(self.k as u32, *esi);
+                for slot in &self.known {
+                    let c = nonzero_coeff(&mut rng);
+                    if let Some(known) = slot {
+                        gf256_mul_add_slice(&mut b, c, known);
+                    } else {
+                        row.push(c);
+                    }
                 }
+                // Reduce against all existing pivots. A new leading nonzero
+                // can be anywhere, so store its index as well as the row.
+                for (p, prev, data) in &mat {
+                    let factor = row[*p];
+                    gf256_mul_add_slice(&mut row, factor, prev);
+                    gf256_mul_add_slice(&mut b, factor, data);
+                }
+                let Some(p) = row.iter().position(|&x| x != 0) else {
+                    continue;
+                };
+                let inv = gf_inv(row[p]);
+                scale(&mut row, inv);
+                scale(&mut b, inv);
+                for (_, prev, data) in &mut mat {
+                    let factor = prev[p];
+                    gf256_mul_add_slice(prev, factor, &row);
+                    gf256_mul_add_slice(data, factor, &b);
+                }
+                mat.push((p, row, b));
+                break;
             }
-            // Reduce against all existing pivots. A new leading nonzero
-            // can be anywhere, so store its index as well as the row.
-            for (p, prev, data) in &mat {
-                let factor = row[*p];
-                ops.mul_add(&mut row, factor, prev);
-                ops.mul_add(&mut b, factor, data);
-            }
-            let Some(p) = row.iter().position(|&x| x != 0) else {
-                continue;
-            };
-            let inv = gf_inv(row[p]);
-            ops.scale(&mut row, inv);
-            ops.scale(&mut b, inv);
-            for (_, prev, data) in &mut mat {
-                let factor = prev[p];
-                ops.mul_add(prev, factor, &row);
-                ops.mul_add(data, factor, &b);
-            }
-            mat.push((p, row, b));
-            break;
         }
-    }
-    mat.sort_unstable_by_key(|row| row.0);
-    let mut missing = mat.into_iter();
-    let mut out = Vec::with_capacity(dec.k * dec.symbol_len);
-    for sym in &dec.known {
-        if let Some(data) = sym {
-            out.extend_from_slice(data);
-        } else {
-            out.extend_from_slice(&missing.next().unwrap().2);
+        mat.sort_unstable_by_key(|row| row.0);
+        let mut missing = mat.into_iter();
+        let mut out = Vec::with_capacity(self.k * self.symbol_len);
+        for sym in &self.known {
+            if let Some(data) = sym {
+                out.extend_from_slice(data);
+            } else {
+                out.extend_from_slice(&missing.next().unwrap().2);
+            }
         }
-    }
-    out.truncate(exact_len);
-    Ok(out)
-}
-
-/// Specialized RaptorQ decode. AVX2 and generic hosts monomorphize this function.
-#[inline(never)]
-fn decode_with<O: RowOps>(
-    dec: &RaptorQDecoder,
-    exact_len: usize,
-    r: usize,
-    ops: O,
-) -> Result<Vec<u8>, FecError> {
-    decode_rows(dec, exact_len, r, ops)
-}
-
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-mod gfni512 {
-    use super::{decode_rows, encode_symbol_rows, RaptorQDecoder, RaptorQEncoder};
-    use crate::error::FecError;
-    use crate::gf256::Gfni512Ops;
-    use alloc::vec::Vec;
-
-    /// Specialized RaptorQ repair for the GFNI 512-bit kernel.
-    ///
-    /// # Safety
-    ///
-    /// The CPU must support AVX-512F/BW/VL and GFNI.
-    #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
-    pub(super) unsafe fn encode_symbol_with(enc: &RaptorQEncoder<'_>, esi: u32, dst: &mut [u8]) {
-        encode_symbol_rows(enc, esi, dst, Gfni512Ops);
-    }
-
-    /// Specialized RaptorQ decode for the GFNI 512-bit kernel.
-    ///
-    /// # Safety
-    ///
-    /// The CPU must support AVX-512F/BW/VL and GFNI.
-    #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
-    pub(super) unsafe fn decode_with(
-        dec: &RaptorQDecoder,
-        exact_len: usize,
-        r: usize,
-    ) -> Result<Vec<u8>, FecError> {
-        decode_rows(dec, exact_len, r, Gfni512Ops)
+        out.truncate(exact_len);
+        Ok(out)
     }
 }
 
