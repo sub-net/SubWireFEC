@@ -137,12 +137,7 @@ fn init_crc_mode() -> u8 {
 fn crc_mode() -> u8 {
     #[cfg(feature = "std")]
     {
-        let mode = CRC_MODE.load(core::sync::atomic::Ordering::Relaxed);
-        if mode == MODE_INIT {
-            init_crc_mode()
-        } else {
-            mode
-        }
+        CRC_MODE.load(core::sync::atomic::Ordering::Relaxed)
     }
     #[cfg(not(feature = "std"))]
     {
@@ -151,7 +146,7 @@ fn crc_mode() -> u8 {
 }
 
 /// Update a running CRC32C value with `bytes`.
-#[inline(always)]
+#[inline]
 pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
@@ -204,6 +199,36 @@ pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(never)]
 fn crc32c_update_x86_fallback(mode: u8, crc: u32, bytes: &[u8]) -> u32 {
+    #[cfg(feature = "std")]
+    let mode = if mode == MODE_INIT {
+        init_crc_mode()
+    } else {
+        mode
+    };
+    if mode == MODE_PCLMUL {
+        // SAFETY: MODE_PCLMUL implies SSE4.2 and PCLMULQDQ. Only complete,
+        // read-only byte chunks are used.
+        unsafe {
+            if bytes.len() >= 3 * x86::LANE {
+                return !x86::fold(!crc, bytes);
+            }
+            return !x86::update(!crc, bytes);
+        }
+    }
+    if mode == MODE_VPCLMUL512 {
+        // SAFETY: MODE_VPCLMUL512 implies SSE4.2, PCLMULQDQ, VPCLMULQDQ,
+        // AVX-512F/BW/VL, AVX2 and AVX. Only complete, read-only chunks
+        // are used.
+        unsafe {
+            if bytes.len() >= 1024 {
+                return fold_vpclmul512(crc, bytes);
+            }
+            if bytes.len() >= 512 {
+                return fold_vpclmul256(crc, bytes);
+            }
+            return !x86::update(!crc, bytes);
+        }
+    }
     if mode == MODE_VPCLMUL256 {
         // SAFETY: MODE_VPCLMUL256 implies SSE4.2, PCLMULQDQ, VPCLMULQDQ, AVX2
         // and AVX. Only complete, read-only byte chunks are used.
@@ -234,7 +259,7 @@ fn scalar(mut crc: u32, bytes: &[u8]) -> u32 {
 }
 
 /// Compute CRC32C over `bytes`.
-#[inline(always)]
+#[inline]
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
 }
