@@ -174,7 +174,7 @@ mod x86 {
             let mut v3 = _mm256_loadu_si256(bytes.as_ptr().add(96).cast());
             v0 = _mm256_xor_si256(
                 v0,
-                _mm256_castsi128_si256(_mm_cvtsi32_si128(crc_inv as i32)),
+                _mm256_zextsi128_si256(_mm_cvtsi32_si128(crc_inv as i32)),
             );
             let k = _mm256_set_epi64x(K1024_HI, K1024_LO, K1024_HI, K1024_LO);
             let mut i = 128;
@@ -214,7 +214,7 @@ mod x86 {
             let mut v3 = _mm512_loadu_si512(bytes.as_ptr().add(192).cast());
             v0 = _mm512_xor_si512(
                 v0,
-                _mm512_castsi128_si512(_mm_cvtsi32_si128(crc_inv as i32)),
+                _mm512_zextsi128_si512(_mm_cvtsi32_si128(crc_inv as i32)),
             );
             let k = _mm512_set_epi64(
                 K2048_HI, K2048_LO, K2048_HI, K2048_LO, K2048_HI, K2048_LO, K2048_HI, K2048_LO,

@@ -55,6 +55,24 @@ fn crc32c_partial_words_folds_and_continuations() {
 }
 
 #[test]
+fn crc32c_dispatch_boundaries() {
+    let bytes: Vec<u8> = (0usize..1100)
+        .map(|i| ((i * 179) ^ (i >> 3)) as u8)
+        .collect();
+    for n in [255, 256, 257, 511, 512, 513, 1023, 1024, 1025] {
+        let s = &bytes[3..3 + n];
+        let seed = 0x98765432;
+        let expected = reference_crc(seed, s);
+        assert_eq!(crc32c_update(seed, s), expected, "n={n}");
+        assert_eq!(crc32c(s), reference_crc(0, s), "crc n={n}");
+        assert_eq!(
+            crc32c_update(crc32c_update(seed, &s[..n / 2]), &s[n / 2..]),
+            expected
+        );
+    }
+}
+
+#[test]
 fn cauchy_rows_match_polynomial_reference_and_decode() {
     for n in [1, 17, 63, 64, 65, 1401] {
         let data: Vec<Vec<u8>> = (0..5)

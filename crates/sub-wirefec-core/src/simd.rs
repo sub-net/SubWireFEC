@@ -31,27 +31,98 @@ pub(crate) mod x86 {
     }
     pub(crate) use has;
 
+    const K_NONE: u8 = 0;
+    const K_GFNI512: u8 = 1;
+    const K_GFNI256: u8 = 2;
+    const K_GFNI128: u8 = 3;
+    const K_AVX2: u8 = 4;
+    const K_SHUFFLE128: u8 = 5;
+    const K_SSE2: u8 = 6;
+
+    #[cfg(feature = "std")]
+    static KERNEL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(K_NONE);
+
+    #[inline(always)]
+    fn detect_kernel() -> u8 {
+        if has!("gfni") {
+            if has!("avx512f") && has!("avx512bw") && has!("avx512vl") {
+                K_GFNI512
+            } else if has!("avx2") {
+                K_GFNI256
+            } else {
+                K_GFNI128
+            }
+        } else if has!("avx2") {
+            K_AVX2
+        } else if has!("ssse3") && has!("sse4.1") {
+            K_SHUFFLE128
+        } else {
+            K_SSE2
+        }
+    }
+
+    #[inline(always)]
+    fn kernel() -> u8 {
+        #[cfg(feature = "std")]
+        {
+            use core::sync::atomic::Ordering;
+            let cached = KERNEL.load(Ordering::Relaxed);
+            if cached != K_NONE {
+                return cached;
+            }
+            let selected = detect_kernel();
+            KERNEL.store(selected, Ordering::Relaxed);
+            selected
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            detect_kernel()
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
-        // SAFETY: each call checks all required CPU features. The kernels
-        // operate on complete unaligned chunks of disjoint slices or in place.
+        // SAFETY: `kernel` returns only IDs whose CPU features were detected.
+        // The kernels operate on complete unaligned chunks of disjoint slices
+        // or in place. Short GFNI and AVX2 rows stay on a 128-bit kernel.
         unsafe {
-            if has!("gfni") {
-                if has!("avx512f") && has!("avx512bw") && has!("avx512vl") {
-                    gfni512::<ADD>(dst, c, src);
-                } else if has!("avx") {
-                    gfni256::<ADD>(dst, c, src);
-                } else {
-                    gfni128::<ADD>(dst, c, src);
-                }
-            } else if has!("avx2") && dst.len() >= 32 {
+            let selected = kernel();
+            // Keep the AVX-512 host path to one cached compare. LLVM otherwise
+            // turns the dense kernel IDs into an indirect jump table.
+            if selected == K_GFNI512 {
+                gfni512::<ADD>(dst, c, src);
+            } else {
+                dispatch_rest::<ADD>(selected, dst, c, src);
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    unsafe fn dispatch_rest<const ADD: bool>(
+        selected: u8,
+        dst: &mut [u8],
+        c: u8,
+        src: Option<&[u8]>,
+    ) {
+        // SAFETY: `selected` is a detected kernel ID. Each callee requires
+        // those CPU features and the same slice invariants as `transform`.
+        unsafe {
+            if selected == K_GFNI256 && dst.len() >= 32 {
+                gfni256::<ADD>(dst, c, src);
+            } else if selected == K_GFNI256 || selected == K_GFNI128 {
+                gfni128::<ADD>(dst, c, src);
+            } else if selected == K_AVX2 && dst.len() >= 32 {
                 avx2::<ADD>(dst, c, src);
-            } else if has!("ssse3") && has!("sse4.1") {
+            } else if (selected == K_AVX2 || selected == K_SHUFFLE128)
+                && has!("ssse3")
+                && has!("sse4.1")
+            {
                 shuffle128::<ADD>(dst, c, src);
             } else {
                 sse2::<ADD>(dst, c, src);
             }
         }
-        true
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
@@ -113,7 +184,7 @@ pub(crate) mod x86 {
         }};
     }
 
-    #[target_feature(enable = "gfni,avx")]
+    #[target_feature(enable = "gfni,avx2")]
     unsafe fn gfni256<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let m = _mm256_set1_epi64x(MATRICES[c as usize] as i64);
         rows!(
@@ -260,7 +331,7 @@ pub(crate) mod x86 {
             check!(shuffle128, has!("ssse3") && has!("sse4.1"));
             check!(avx2, has!("avx2"));
             check!(gfni128, has!("gfni"));
-            check!(gfni256, has!("gfni") && has!("avx"));
+            check!(gfni256, has!("gfni") && has!("avx2"));
             check!(
                 gfni512,
                 has!("gfni") && has!("avx512f") && has!("avx512bw") && has!("avx512vl")
