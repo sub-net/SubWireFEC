@@ -59,7 +59,9 @@ fn crc32c_dispatch_boundaries() {
     let bytes: Vec<u8> = (0usize..1100)
         .map(|i| ((i * 179) ^ (i >> 3)) as u8)
         .collect();
-    for n in [255, 256, 257, 511, 512, 513, 1023, 1024, 1025] {
+    for n in [
+        255, 256, 257, 511, 512, 513, 671, 672, 673, 1023, 1024, 1025,
+    ] {
         let s = &bytes[3..3 + n];
         let seed = 0x98765432;
         let expected = reference_crc(seed, s);

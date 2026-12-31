@@ -202,7 +202,7 @@ fn transform<const ADD: bool>(dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
 #[derive(Clone, Copy)]
 pub(crate) struct SliceKernel {
     #[cfg(feature = "simd")]
-    id: u8,
+    rows: crate::simd::ResolvedRows,
 }
 
 impl SliceKernel {
@@ -211,7 +211,7 @@ impl SliceKernel {
         #[cfg(feature = "simd")]
         {
             Self {
-                id: crate::simd::kernel_id(),
+                rows: crate::simd::ResolvedRows::detect(),
             }
         }
         #[cfg(not(feature = "simd"))]
@@ -261,7 +261,7 @@ impl SliceKernel {
             return;
         }
         #[cfg(feature = "simd")]
-        if dst.len() >= 16 && crate::simd::transform_with_id::<ADD>(self.id, dst, coeff, src) {
+        if dst.len() >= 16 && self.rows.apply::<ADD>(dst, coeff, src) {
             return;
         }
         scalar::<ADD>(dst, coeff, src);

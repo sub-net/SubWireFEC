@@ -31,11 +31,22 @@ pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
     {
         use crate::simd::x86::has;
         if has!("sse4.2") {
-            // SAFETY: SSE4.2 verified. Folding also checks PCLMULQDQ or
-            // VPCLMULQDQ. Only complete, read-only byte chunks are used.
+            // SAFETY: SSE4.2 verified. VPCLMUL folding also checks AVX2 or
+            // AVX-512F/BW/VL. The 3-chain path checks PCLMULQDQ. Only
+            // complete, read-only byte chunks are used.
             unsafe {
-                if bytes.len() >= 256 && has!("pclmulqdq") {
-                    return fold_pclmul(crc, bytes);
+                if has!("vpclmulqdq")
+                    && has!("pclmulqdq")
+                    && ((bytes.len() >= 1024
+                        && has!("avx512f")
+                        && has!("avx512bw")
+                        && has!("avx512vl"))
+                        || (bytes.len() >= 512 && has!("avx2") && has!("avx")))
+                {
+                    return fold_vpclmul(crc, bytes);
+                }
+                if bytes.len() >= 3 * x86::LANE && has!("pclmulqdq") {
+                    return !x86::fold(!crc, bytes);
                 }
                 return !x86::update(!crc, bytes);
             }
@@ -70,24 +81,18 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-unsafe fn fold_pclmul(crc: u32, bytes: &[u8]) -> u32 {
+unsafe fn fold_vpclmul(crc: u32, bytes: &[u8]) -> u32 {
     use crate::simd::x86::has;
     let n16 = bytes.len() & !15;
     let (body, tail) = bytes.split_at(n16);
-    // SAFETY: caller checked SSE4.2 and PCLMULQDQ. VPCLMUL paths also check
-    // AVX2 or AVX-512F/BW/VL. Body length is a multiple of 16 and at least 256.
+    // SAFETY: caller checked SSE4.2, PCLMULQDQ and VPCLMULQDQ, plus AVX2 or
+    // AVX-512F/BW/VL. Body length is a multiple of 16 and at least 512.
     let mid = unsafe {
-        if has!("vpclmulqdq")
-            && has!("avx512f")
-            && has!("avx512bw")
-            && has!("avx512vl")
-            && body.len() >= 1024
-        {
+        if has!("avx512f") && has!("avx512bw") && has!("avx512vl") && body.len() >= 1024 {
             x86::fold512(!crc, body)
-        } else if has!("vpclmulqdq") && has!("avx2") && has!("avx") && body.len() >= 512 {
-            x86::fold256(!crc, body)
         } else {
-            x86::fold128(!crc, body)
+            debug_assert!(has!("avx2") && has!("avx") && body.len() >= 512);
+            x86::fold256(!crc, body)
         }
     };
     if tail.is_empty() {
@@ -101,13 +106,12 @@ unsafe fn fold_pclmul(crc: u32, bytes: &[u8]) -> u32 {
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use core::arch::x86_64::*;
+    pub(super) const LANE: usize = 224;
 
     // Reflected CRC32C fold constants: reflect33(x^E mod P) for the matching
     // bit distance. Pair order is (x^(D+32), x^(D-32)).
     const K128_LO: i64 = 0xf20c_0dfe;
     const K128_HI: i64 = 0x1_4cd0_0bd6;
-    const K512_LO: i64 = 0x740e_ef02;
-    const K512_HI: i64 = 0x9e4a_ddf8;
     const K1024_LO: i64 = 0x6992_cea2;
     const K1024_HI: i64 = 0x0d3b_6092;
     const K2048_LO: i64 = 0xdcb1_7aa4;
@@ -125,42 +129,49 @@ mod x86 {
         crc
     }
 
-    #[target_feature(enable = "sse4.2,pclmulqdq")]
-    pub(super) unsafe fn fold128(crc_inv: u32, bytes: &[u8]) -> u32 {
-        assert!(bytes.len() >= 16 && bytes.len().is_multiple_of(16));
-        // SAFETY: SSE4.2 and PCLMULQDQ enabled. Every load is a complete
-        // 16-byte chunk inside `bytes`.
-        unsafe {
-            let k = _mm_set_epi64x(K128_HI, K128_LO);
-            let mut x = _mm_xor_si128(
-                _mm_loadu_si128(bytes.as_ptr().cast()),
-                _mm_cvtsi32_si128(crc_inv as i32),
-            );
-            let mut i = 16;
-            if bytes.len() >= 64 {
-                let mut x0 = x;
-                let mut x1 = _mm_loadu_si128(bytes.as_ptr().add(16).cast());
-                let mut x2 = _mm_loadu_si128(bytes.as_ptr().add(32).cast());
-                let mut x3 = _mm_loadu_si128(bytes.as_ptr().add(48).cast());
-                let k4 = _mm_set_epi64x(K512_HI, K512_LO);
-                i = 64;
-                while i + 64 <= bytes.len() {
-                    x0 = fold_one(x0, _mm_loadu_si128(bytes.as_ptr().add(i).cast()), k4);
-                    x1 = fold_one(x1, _mm_loadu_si128(bytes.as_ptr().add(i + 16).cast()), k4);
-                    x2 = fold_one(x2, _mm_loadu_si128(bytes.as_ptr().add(i + 32).cast()), k4);
-                    x3 = fold_one(x3, _mm_loadu_si128(bytes.as_ptr().add(i + 48).cast()), k4);
-                    i += 64;
-                }
-                x = fold_one(x0, x1, k);
-                x = fold_one(x, x2, k);
-                x = fold_one(x, x3, k);
-            }
-            while i + 16 <= bytes.len() {
-                x = fold_one(x, _mm_loadu_si128(bytes.as_ptr().add(i).cast()), k);
-                i += 16;
-            }
-            reduce16(x)
+    // Reflected polynomial multiplier for advancing by n zero bytes. The
+    // final 64-bit CRC32C instruction performs the last eight bytes of reduction.
+    const fn shift_factor(n: usize) -> i64 {
+        let mut v = 1u32;
+        let mut i = 8;
+        while i < n {
+            v = (v >> 8) ^ super::CRC32C_TABLE[(v & 255) as usize];
+            i += 1;
         }
+        v as i64
+    }
+
+    #[target_feature(enable = "sse4.2,pclmulqdq")]
+    pub(super) unsafe fn fold(mut crc: u32, bytes: &[u8]) -> u32 {
+        // Three independent CRC chains hide the instruction latency. Fold
+        // their raw states by advancing A two lanes and B one lane.
+        const ONE: i64 = shift_factor(LANE);
+        const TWO: i64 = shift_factor(2 * LANE);
+        let factors = _mm_set_epi64x(ONE, TWO);
+        let (groups, tail) = bytes.as_chunks::<{ 3 * LANE }>();
+        for group in groups {
+            let [a, b, c] = group.as_chunks::<LANE>().0 else {
+                unreachable!()
+            };
+            let mut x = crc as u64;
+            let mut y = 0;
+            let mut z = 0;
+            for i in (0..LANE).step_by(8) {
+                let word = |row: &[u8; LANE]| u64::from_le_bytes(row[i..i + 8].try_into().unwrap());
+                x = _mm_crc32_u64(x, word(a));
+                y = _mm_crc32_u64(y, word(b));
+                z = _mm_crc32_u64(z, word(c));
+            }
+            let xy = _mm_set_epi64x(y as i64, x as i64);
+            let sum = _mm_xor_si128(
+                _mm_clmulepi64_si128::<0>(xy, factors),
+                _mm_clmulepi64_si128::<0x11>(xy, factors),
+            );
+            crc = (_mm_crc32_u64(0, _mm_cvtsi128_si64(sum) as u64) ^ z) as u32;
+        }
+        // SAFETY: SSE4.2 is a prerequisite of fold. The remaining slice is
+        // read-only and update reads only complete words plus individual bytes.
+        unsafe { update(crc, tail) }
     }
 
     #[target_feature(enable = "sse4.2,pclmulqdq,vpclmulqdq,avx,avx2")]
@@ -320,5 +331,101 @@ mod aarch64_crc {
             crc = __crc32cb(crc, b);
         }
         crc
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+mod fold_path_tests {
+    use super::{crc32c_update, scalar};
+
+    fn patterned(n: usize) -> [u8; 1408] {
+        let mut bytes = [0u8; 1408];
+        let mut i = 0;
+        while i < n {
+            bytes[i] = ((i * 179) ^ (i >> 3)) as u8;
+            i += 1;
+        }
+        bytes
+    }
+
+    fn finish_tail(mid: u32, tail: &[u8]) -> u32 {
+        if tail.is_empty() {
+            !mid
+        } else {
+            // SAFETY: tests that call this already checked SSE4.2.
+            unsafe { !super::x86::update(mid, tail) }
+        }
+    }
+
+    #[test]
+    fn three_chain_fold_matches_scalar() {
+        use crate::simd::x86::has;
+        if !(has!("sse4.2") && has!("pclmulqdq")) {
+            return;
+        }
+        let seed = 0x9876_5432;
+        for n in [672, 673, 896, 1400] {
+            let bytes = patterned(n);
+            let s = &bytes[..n];
+            // SAFETY: SSE4.2 and PCLMULQDQ checked above. `fold` reads only
+            // complete 8-byte words and remaining bytes from `s`.
+            let got = unsafe { !super::x86::fold(!seed, s) };
+            assert_eq!(got, scalar(seed, s), "3-chain n={n}");
+            assert_eq!(crc32c_update(seed, s), scalar(seed, s), "dispatch n={n}");
+        }
+    }
+
+    #[test]
+    fn fold256_matches_scalar() {
+        use crate::simd::x86::has;
+        if !(has!("sse4.2")
+            && has!("pclmulqdq")
+            && has!("vpclmulqdq")
+            && has!("avx2")
+            && has!("avx"))
+        {
+            return;
+        }
+        let seed = 0x9876_5432;
+        for n in [512, 513, 1023] {
+            let bytes = patterned(n);
+            let s = &bytes[..n];
+            let n16 = n & !15;
+            let (body, tail) = s.split_at(n16);
+            // SAFETY: VPCLMULQDQ, AVX2 and AVX checked above. Body length is a
+            // multiple of 16 and at least 512.
+            let mid = unsafe { super::x86::fold256(!seed, body) };
+            assert_eq!(finish_tail(mid, tail), scalar(seed, s), "fold256 n={n}");
+        }
+    }
+
+    #[test]
+    fn fold512_matches_scalar() {
+        use crate::simd::x86::has;
+        if !(has!("sse4.2")
+            && has!("pclmulqdq")
+            && has!("vpclmulqdq")
+            && has!("avx512f")
+            && has!("avx512bw")
+            && has!("avx512vl"))
+        {
+            return;
+        }
+        let seed = 0x9876_5432;
+        for n in [1024, 1025, 1400] {
+            let bytes = patterned(n);
+            let s = &bytes[..n];
+            let n16 = n & !15;
+            let (body, tail) = s.split_at(n16);
+            // SAFETY: VPCLMULQDQ and AVX-512F/BW/VL checked above. Body length
+            // is a multiple of 16 and at least 1024.
+            let mid = unsafe { super::x86::fold512(!seed, body) };
+            assert_eq!(finish_tail(mid, tail), scalar(seed, s), "fold512 n={n}");
+        }
     }
 }
