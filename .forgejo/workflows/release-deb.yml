@@ -723,6 +723,13 @@ jobs:
               return None, None
 
           api = f"https://api.github.com/repos/{gh_repo}"
+          repo_st, _ = gh_req("GET", api, label=f"check mirror repo {gh_repo}")
+          if repo_st in (403, 404):
+              print(
+                  f"GitHub mirror repo {gh_repo} is not provisioned or not accessible "
+                  f"(HTTP {repo_st}) — skipping GitHub release mirror"
+              )
+              raise SystemExit(0)
           tag_q = urllib.parse.quote(tag, safe="")
           st, rel = gh_req("GET", f"{api}/releases/tags/{tag_q}", label=f"lookup release {tag}")
           if st == 404:
