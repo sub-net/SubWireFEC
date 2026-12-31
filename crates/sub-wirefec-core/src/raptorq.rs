@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::error::FecError;
 use crate::format::{MAX_BLOCK_BYTES, MAX_BLOCK_SYMBOLS, MAX_SYMBOL_BYTES};
-use crate::gf256::{gf256_mul_add_slice, gf_inv, scale};
+use crate::gf256::{gf_inv, SliceKernel};
 use crate::tetrys::nonzero_coeff;
 
 /// Systematic fountain encoder producing arbitrary repair symbols on demand.
@@ -52,9 +52,10 @@ impl<'a> RaptorQEncoder<'a> {
         }
         dst.fill(0);
         let mut rng = seed_for_esi(self.k as u32, esi);
+        let kernel = SliceKernel::detect();
         for src in self.source.chunks(self.symbol_len) {
             let c = nonzero_coeff(&mut rng);
-            gf256_mul_add_slice(dst, c, src);
+            kernel.mul_add_slice(dst, c, src);
         }
         Ok(())
     }
@@ -130,6 +131,7 @@ impl RaptorQDecoder {
         // repairs must not multiply the work when just one symbol is missing.
         let mut mat: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::with_capacity(r);
         let mut repairs = self.repairs.iter();
+        let kernel = SliceKernel::detect();
         for _ in 0..r {
             loop {
                 let (esi, sym) = repairs.next().ok_or(FecError::NotEnoughSymbols)?;
@@ -139,7 +141,7 @@ impl RaptorQDecoder {
                 for slot in &self.known {
                     let c = nonzero_coeff(&mut rng);
                     if let Some(known) = slot {
-                        gf256_mul_add_slice(&mut b, c, known);
+                        kernel.mul_add_slice(&mut b, c, known);
                     } else {
                         row.push(c);
                     }
@@ -148,19 +150,19 @@ impl RaptorQDecoder {
                 // can be anywhere, so store its index as well as the row.
                 for (p, prev, data) in &mat {
                     let factor = row[*p];
-                    gf256_mul_add_slice(&mut row, factor, prev);
-                    gf256_mul_add_slice(&mut b, factor, data);
+                    kernel.mul_add_slice(&mut row, factor, prev);
+                    kernel.mul_add_slice(&mut b, factor, data);
                 }
                 let Some(p) = row.iter().position(|&x| x != 0) else {
                     continue;
                 };
                 let inv = gf_inv(row[p]);
-                scale(&mut row, inv);
-                scale(&mut b, inv);
+                kernel.scale(&mut row, inv);
+                kernel.scale(&mut b, inv);
                 for (_, prev, data) in &mut mat {
                     let factor = prev[p];
-                    gf256_mul_add_slice(prev, factor, &row);
-                    gf256_mul_add_slice(data, factor, &b);
+                    kernel.mul_add_slice(prev, factor, &row);
+                    kernel.mul_add_slice(data, factor, &b);
                 }
                 mat.push((p, row, b));
                 break;

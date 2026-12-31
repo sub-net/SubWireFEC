@@ -198,6 +198,76 @@ fn transform<const ADD: bool>(dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
     scalar::<ADD>(dst, coeff, src);
 }
 
+/// Host kernel resolved once for a codec call, then reused by every row.
+#[derive(Clone, Copy)]
+pub(crate) struct SliceKernel {
+    #[cfg(feature = "simd")]
+    id: u8,
+}
+
+impl SliceKernel {
+    #[inline]
+    pub(crate) fn detect() -> Self {
+        #[cfg(feature = "simd")]
+        {
+            Self {
+                id: crate::simd::kernel_id(),
+            }
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            Self {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mul_add_slice(self, dst: &mut [u8], coeff: u8, src: &[u8]) {
+        let n = dst.len().min(src.len());
+        self.apply::<true>(&mut dst[..n], coeff, Some(&src[..n]));
+    }
+
+    #[inline]
+    pub(crate) fn mul_slice(self, dst: &mut [u8], coeff: u8, src: &[u8]) {
+        let n = dst.len().min(src.len());
+        self.apply::<false>(&mut dst[..n], coeff, Some(&src[..n]));
+    }
+
+    #[inline]
+    pub(crate) fn scale(self, dst: &mut [u8], coeff: u8) {
+        if coeff != 1 {
+            self.apply::<false>(dst, coeff, None);
+        }
+    }
+
+    // None means the input is the old destination, never an aliased reference.
+    #[inline]
+    fn apply<const ADD: bool>(self, dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
+        if coeff == 0 {
+            if !ADD {
+                dst.fill(0);
+            }
+            return;
+        }
+        if coeff == 1 {
+            if let Some(src) = src {
+                if ADD {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d ^= s;
+                    }
+                } else {
+                    dst.copy_from_slice(src);
+                }
+            }
+            return;
+        }
+        #[cfg(feature = "simd")]
+        if dst.len() >= 16 && crate::simd::transform_with_id::<ADD>(self.id, dst, coeff, src) {
+            return;
+        }
+        scalar::<ADD>(dst, coeff, src);
+    }
+}
+
 /// Portable reference implementation.
 pub fn gf256_mul_add_scalar(dst: &mut [u8], coeff: u8, src: &[u8]) {
     let n = dst.len().min(src.len());

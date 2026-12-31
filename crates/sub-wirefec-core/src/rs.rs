@@ -5,7 +5,7 @@
 
 use crate::error::FecError;
 use crate::format::MAX_RS_SHARDS;
-use crate::gf256::{gf256_mul_add_slice, gf256_mul_slice, gf_div, gf_inv, scale};
+use crate::gf256::{gf_div, gf_inv, SliceKernel};
 
 /// Maximum stack-only `k` for zero-alloc [`RsCodec::decode_small_into`].
 pub const MAX_STACK_K: usize = 64;
@@ -57,10 +57,11 @@ impl RsCodec {
         if data.iter().any(|s| s.len() != sym_len) || parity.iter().any(|s| s.len() != sym_len) {
             return Err(FecError::InvalidArgument);
         }
+        let kernel = SliceKernel::detect();
         for (p, pbuf) in parity.iter_mut().enumerate() {
-            gf256_mul_slice(pbuf, self.parity_coeff(p, 0), data[0]);
+            kernel.mul_slice(pbuf, self.parity_coeff(p, 0), data[0]);
             for (c, dbuf) in data.iter().enumerate().skip(1) {
-                gf256_mul_add_slice(pbuf, self.parity_coeff(p, c), dbuf);
+                kernel.mul_add_slice(pbuf, self.parity_coeff(p, c), dbuf);
             }
         }
         Ok(())
@@ -165,6 +166,7 @@ fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
     rhs: &mut [D],
     k: usize,
 ) -> Result<(), FecError> {
+    let kernel = SliceKernel::detect();
     for col in 0..k {
         let pivot = (col..mat.len())
             .find(|&r| mat[r].as_mut()[col] != 0)
@@ -181,8 +183,8 @@ fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
         let (data, below) = rest.split_first_mut().unwrap();
         let data = data.as_mut();
         let inv = gf_inv(pivot[0]);
-        scale(pivot, inv);
-        scale(data, inv);
+        kernel.scale(pivot, inv);
+        kernel.scale(data, inv);
         for (row, dst) in top
             .iter_mut()
             .chain(bottom)
@@ -191,8 +193,8 @@ fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
             let row = &mut row.as_mut()[col..k];
             let factor = row[0];
             if factor != 0 {
-                gf256_mul_add_slice(row, factor, pivot);
-                gf256_mul_add_slice(dst.as_mut(), factor, data);
+                kernel.mul_add_slice(row, factor, pivot);
+                kernel.mul_add_slice(dst.as_mut(), factor, data);
             }
         }
     }

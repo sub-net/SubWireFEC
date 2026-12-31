@@ -31,6 +31,7 @@ pub(crate) mod x86 {
     }
     pub(crate) use has;
 
+    #[cfg(feature = "std")]
     const K_NONE: u8 = 0;
     const K_GFNI512: u8 = 1;
     const K_GFNI256: u8 = 2;
@@ -62,7 +63,7 @@ pub(crate) mod x86 {
     }
 
     #[inline(always)]
-    fn kernel() -> u8 {
+    pub(crate) fn kernel() -> u8 {
         #[cfg(feature = "std")]
         {
             use core::sync::atomic::Ordering;
@@ -82,11 +83,20 @@ pub(crate) mod x86 {
 
     #[inline(always)]
     pub(super) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
-        // SAFETY: `kernel` returns only IDs whose CPU features were detected.
-        // The kernels operate on complete unaligned chunks of disjoint slices
-        // or in place. Short GFNI and AVX2 rows stay on a 128-bit kernel.
+        transform_with::<ADD>(kernel(), dst, c, src)
+    }
+
+    #[inline(always)]
+    pub(super) fn transform_with<const ADD: bool>(
+        selected: u8,
+        dst: &mut [u8],
+        c: u8,
+        src: Option<&[u8]>,
+    ) -> bool {
+        // SAFETY: `selected` is a detected kernel ID. The kernels operate on
+        // complete unaligned chunks of disjoint slices or in place. Short GFNI
+        // and AVX2 rows stay on a 128-bit kernel.
         unsafe {
-            let selected = kernel();
             // Keep the AVX-512 host path to one cached compare. LLVM otherwise
             // turns the dense kernel IDs into an indirect jump table.
             if selected == K_GFNI512 {
@@ -340,8 +350,31 @@ pub(crate) mod x86 {
     }
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) fn kernel_id() -> u8 {
+    x86::kernel()
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
     x86::transform::<ADD>(dst, c, src)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) fn transform_with_id<const ADD: bool>(
+    id: u8,
+    dst: &mut [u8],
+    c: u8,
+    src: Option<&[u8]>,
+) -> bool {
+    x86::transform_with::<ADD>(id, dst, c, src)
+}
+
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) fn kernel_id() -> u8 {
+    0
 }
 
 #[cfg(any(
@@ -398,11 +431,47 @@ pub(crate) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8
     true
 }
 
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) fn transform_with_id<const ADD: bool>(
+    _id: u8,
+    dst: &mut [u8],
+    c: u8,
+    src: Option<&[u8]>,
+) -> bool {
+    transform::<ADD>(dst, c, src)
+}
+
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+pub(crate) fn kernel_id() -> u8 {
+    0
+}
+
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 pub(crate) fn transform<const ADD: bool>(_: &mut [u8], _: u8, _: Option<&[u8]>) -> bool {
+    false
+}
+
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+pub(crate) fn transform_with_id<const ADD: bool>(
+    _: u8,
+    _: &mut [u8],
+    _: u8,
+    _: Option<&[u8]>,
+) -> bool {
     false
 }
