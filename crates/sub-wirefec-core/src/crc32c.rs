@@ -24,42 +24,201 @@ const fn make_table() -> [u32; 256] {
 
 static CRC32C_TABLE: [u32; 256] = make_table();
 
-/// Update a running CRC32C value with `bytes`.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+const MODE_SCALAR: u8 = 1;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+const MODE_SSE42: u8 = 2;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+const MODE_PCLMUL: u8 = 3;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+const MODE_VPCLMUL256: u8 = 4;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+const MODE_VPCLMUL512: u8 = 5;
+
+#[cfg(all(
+    feature = "simd",
+    feature = "std",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+const MODE_INIT: u8 = 0;
+
+#[cfg(all(
+    feature = "simd",
+    feature = "std",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+static CRC_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(MODE_INIT);
+
+#[cfg(all(
+    feature = "simd",
+    not(feature = "std"),
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+const CRC_MODE: u8 = detect_crc_mode_const();
+
+// Keep the crate-private `has` re-export live on no_std, where detection is
+// compile-time and the std initializer is absent.
+#[cfg(all(
+    feature = "simd",
+    not(feature = "std"),
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+const _: bool = crate::simd::x86::has!("sse2");
+
+#[cfg(all(
+    feature = "simd",
+    not(feature = "std"),
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+const fn detect_crc_mode_const() -> u8 {
+    if !cfg!(target_feature = "sse4.2") {
+        MODE_SCALAR
+    } else if cfg!(target_feature = "vpclmulqdq")
+        && cfg!(target_feature = "pclmulqdq")
+        && cfg!(target_feature = "avx512f")
+        && cfg!(target_feature = "avx512bw")
+        && cfg!(target_feature = "avx512vl")
+        && cfg!(target_feature = "avx2")
+        && cfg!(target_feature = "avx")
+    {
+        MODE_VPCLMUL512
+    } else if cfg!(target_feature = "vpclmulqdq")
+        && cfg!(target_feature = "pclmulqdq")
+        && cfg!(target_feature = "avx2")
+        && cfg!(target_feature = "avx")
+    {
+        MODE_VPCLMUL256
+    } else if cfg!(target_feature = "pclmulqdq") {
+        MODE_PCLMUL
+    } else {
+        MODE_SSE42
+    }
+}
+
+#[cfg(all(
+    feature = "simd",
+    feature = "std",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+#[cold]
+#[inline(never)]
+fn init_crc_mode() -> u8 {
+    use crate::simd::x86::has;
+    let mode = if !has!("sse4.2") {
+        MODE_SCALAR
+    } else if has!("vpclmulqdq")
+        && has!("pclmulqdq")
+        && has!("avx512f")
+        && has!("avx512bw")
+        && has!("avx512vl")
+        && has!("avx2")
+        && has!("avx")
+    {
+        MODE_VPCLMUL512
+    } else if has!("vpclmulqdq") && has!("pclmulqdq") && has!("avx2") && has!("avx") {
+        MODE_VPCLMUL256
+    } else if has!("pclmulqdq") {
+        MODE_PCLMUL
+    } else {
+        MODE_SSE42
+    };
+    CRC_MODE.store(mode, core::sync::atomic::Ordering::Relaxed);
+    mode
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
+fn crc_mode() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        let mode = CRC_MODE.load(core::sync::atomic::Ordering::Relaxed);
+        if mode == MODE_INIT {
+            init_crc_mode()
+        } else {
+            mode
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        CRC_MODE
+    }
+}
+
+/// Update a running CRC32C value with `bytes`.
+#[inline(always)]
 pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
-        use crate::simd::x86::has;
-        if has!("sse4.2") {
-            // SAFETY: SSE4.2 verified. VPCLMUL folding also checks AVX2 or
-            // AVX-512F/BW/VL. The 3-chain path checks PCLMULQDQ. Only
-            // complete, read-only byte chunks are used.
-            unsafe {
-                if has!("vpclmulqdq")
-                    && has!("pclmulqdq")
-                    && ((bytes.len() >= 1024
-                        && has!("avx512f")
-                        && has!("avx512bw")
-                        && has!("avx512vl"))
-                        || (bytes.len() >= 512 && has!("avx2") && has!("avx")))
-                {
-                    return fold_vpclmul(crc, bytes);
+        let mode = crc_mode();
+        match mode {
+            MODE_PCLMUL => {
+                // SAFETY: MODE_PCLMUL implies SSE4.2 and PCLMULQDQ. Only complete,
+                // read-only byte chunks are used.
+                unsafe {
+                    if bytes.len() >= 3 * x86::LANE {
+                        !x86::fold(!crc, bytes)
+                    } else {
+                        !x86::update(!crc, bytes)
+                    }
                 }
-                if bytes.len() >= 3 * x86::LANE && has!("pclmulqdq") {
-                    return !x86::fold(!crc, bytes);
-                }
-                return !x86::update(!crc, bytes);
             }
+            MODE_VPCLMUL512 => {
+                // SAFETY: MODE_VPCLMUL512 implies SSE4.2, PCLMULQDQ, VPCLMULQDQ,
+                // AVX-512F/BW/VL, AVX2 and AVX. Only complete, read-only chunks
+                // are used.
+                unsafe {
+                    if bytes.len() >= 1024 {
+                        fold_vpclmul512(crc, bytes)
+                    } else if bytes.len() >= 512 {
+                        fold_vpclmul256(crc, bytes)
+                    } else {
+                        !x86::update(!crc, bytes)
+                    }
+                }
+            }
+            _ => crc32c_update_x86_fallback(mode, crc, bytes),
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     {
-        if aarch64_crc::available() {
-            // SAFETY: CRC feature detected or compiled in. The kernel reads
-            // only complete words and remaining bytes from `bytes`.
-            unsafe {
-                return !aarch64_crc::update(!crc, bytes);
+        #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+        {
+            if aarch64_crc::available() {
+                // SAFETY: CRC feature detected or compiled in. The kernel reads
+                // only complete words and remaining bytes from `bytes`.
+                unsafe {
+                    return !aarch64_crc::update(!crc, bytes);
+                }
             }
+        }
+        scalar(crc, bytes)
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(never)]
+fn crc32c_update_x86_fallback(mode: u8, crc: u32, bytes: &[u8]) -> u32 {
+    if mode == MODE_VPCLMUL256 {
+        // SAFETY: MODE_VPCLMUL256 implies SSE4.2, PCLMULQDQ, VPCLMULQDQ, AVX2
+        // and AVX. Only complete, read-only byte chunks are used.
+        unsafe {
+            if bytes.len() >= 512 {
+                return fold_vpclmul256(crc, bytes);
+            }
+            return !x86::update(!crc, bytes);
+        }
+    }
+    if mode == MODE_SSE42 {
+        // SAFETY: MODE_SSE42 implies SSE4.2. Only complete, read-only byte
+        // chunks are used.
+        unsafe {
+            return !x86::update(!crc, bytes);
         }
     }
     scalar(crc, bytes)
@@ -75,26 +234,35 @@ fn scalar(mut crc: u32, bytes: &[u8]) -> u32 {
 }
 
 /// Compute CRC32C over `bytes`.
-#[inline]
+#[inline(always)]
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-unsafe fn fold_vpclmul(crc: u32, bytes: &[u8]) -> u32 {
-    use crate::simd::x86::has;
+#[inline(never)]
+unsafe fn fold_vpclmul512(crc: u32, bytes: &[u8]) -> u32 {
     let n16 = bytes.len() & !15;
     let (body, tail) = bytes.split_at(n16);
-    // SAFETY: caller checked SSE4.2, PCLMULQDQ and VPCLMULQDQ, plus AVX2 or
-    // AVX-512F/BW/VL. Body length is a multiple of 16 and at least 512.
-    let mid = unsafe {
-        if has!("avx512f") && has!("avx512bw") && has!("avx512vl") && body.len() >= 1024 {
-            x86::fold512(!crc, body)
-        } else {
-            debug_assert!(has!("avx2") && has!("avx") && body.len() >= 512);
-            x86::fold256(!crc, body)
-        }
-    };
+    // SAFETY: caller selected MODE_VPCLMUL512. Body length is a multiple of 16
+    // and at least 1024.
+    let mid = unsafe { x86::fold512(!crc, body) };
+    if tail.is_empty() {
+        !mid
+    } else {
+        // SAFETY: SSE4.2 remains available for the short tail.
+        unsafe { !x86::update(mid, tail) }
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(never)]
+unsafe fn fold_vpclmul256(crc: u32, bytes: &[u8]) -> u32 {
+    let n16 = bytes.len() & !15;
+    let (body, tail) = bytes.split_at(n16);
+    // SAFETY: caller selected MODE_VPCLMUL256 or MODE_VPCLMUL512. Body length
+    // is a multiple of 16 and at least 512.
+    let mid = unsafe { x86::fold256(!crc, body) };
     if tail.is_empty() {
         !mid
     } else {
