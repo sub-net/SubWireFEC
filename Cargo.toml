@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-wirefec-core",
+    "crates/sub-wirefec-cli",
+    "crates/sub-wirefec-ffi",
+    "crates/sub-wirefec-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license-file = "LICENSE"
+repository = "https://git.exil.es/algo/SubWireFEC"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubWireFEC contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# CLI-only PGO profile: fat LTO + panic=abort. Do not use for `sub-wirefec-ffi`,
+# which relies on `std::panic::catch_unwind` across C99 FFI boundaries.
+[profile.release-pgo]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

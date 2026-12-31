@@ -1,0 +1,23 @@
+[package]
+name = "sub-wirefec-ffi"
+description = "C99 FFI bindings (cdylib + staticlib + rlib) for SubWireFEC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["fec", "network-coding", "reed-solomon", "raptorq", "ffi"]
+categories = ["algorithms", "network-programming", "api-bindings"]
+
+[lib]
+name = "sub_wirefec"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+simd = ["sub-wirefec-core/std", "sub-wirefec-core/simd"]
+
+[dependencies]
+sub-wirefec-core = { path = "../sub-wirefec-core", features = ["std"] }

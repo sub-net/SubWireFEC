@@ -1,0 +1,23 @@
+[package]
+name = "sub-wirefec-wasm"
+description = "WebAssembly (wasm-bindgen) bindings for SubWireFEC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["fec", "network-coding", "reed-solomon", "wasm", "webassembly"]
+categories = ["algorithms", "network-programming", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+simd = ["sub-wirefec-core/simd"]
+
+[dependencies]
+sub-wirefec-core = { path = "../sub-wirefec-core", features = ["alloc"] }
+wasm-bindgen = "0.2"

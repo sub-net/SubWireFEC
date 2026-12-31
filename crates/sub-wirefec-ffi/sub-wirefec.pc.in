@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-wirefec
+Description: SubWireFEC C99 packet erasure FEC and network-coding library
+URL: https://git.exil.es/algo/SubWireFEC
+Version: @VERSION@
+Libs: -L${libdir} -lsub_wirefec
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

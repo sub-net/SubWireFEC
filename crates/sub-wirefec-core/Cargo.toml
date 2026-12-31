@@ -1,0 +1,24 @@
+[package]
+name = "sub-wirefec-core"
+description = "SubWireFEC: zero-alloc no_std Tetrys, SW-RLNC early-eviction, Reed-Solomon, and RaptorQ packet erasure FEC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["fec", "network-coding", "reed-solomon", "raptorq", "no-std"]
+categories = ["algorithms", "network-programming", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+simd = []
+
+[dependencies]

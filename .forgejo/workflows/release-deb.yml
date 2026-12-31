@@ -1,0 +1,863 @@
+name: Release Debian Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package (e.g. v0.1.0; defaults to workspace version)'
+        required: false
+        default: ''
+
+concurrency:
+  group: subwirefec-release-deb
+  cancel-in-progress: false
+
+jobs:
+  release-deb:
+    runs-on: linux-amd64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag, checkout exact tag commit, and verify version alignment
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            tag="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            ws_ver_head="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+            tag="v${ws_ver_head}"
+          fi
+
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([~+-][0-9A-Za-z.+~-]+)?$ ]]; then
+            echo "error: invalid release tag '${tag}'" >&2
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            git fetch --tags --force origin
+            tag_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
+            git checkout --detach "${tag_commit}"
+            head_commit="$(git rev-parse HEAD)"
+            if [[ "${head_commit}" != "${tag_commit}" ]]; then
+              echo "error: checked-out HEAD (${head_commit}) does not match tag ${tag} (${tag_commit})" >&2
+              exit 1
+            fi
+          fi
+
+          ws_ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          ver="${tag#v}"
+          if [[ "${ver}" != "${ws_ver}" ]]; then
+            echo "error: tag version '${ver}' does not match Cargo.toml workspace version '${ws_ver}'" >&2
+            exit 1
+          fi
+          hdr_ver="$(awk -F'"' '/^#define SUB_WIREFEC_VERSION_STRING[[:space:]]+"/ { print $2; exit }' crates/sub-wirefec-ffi/include/sub_wirefec.h)"
+          if [[ "${ver}" != "${hdr_ver}" ]]; then
+            echo "error: tag version '${ver}' does not match SUB_WIREFEC_VERSION_STRING '${hdr_ver}'" >&2
+            exit 1
+          fi
+
+          arch="$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)"
+          multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+          {
+            echo "tag=${tag}"
+            echo "version=${ver}"
+            echo "deb_version=${ver}-1"
+            echo "arch=${arch}"
+            echo "multiarch=${multiarch}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: tag=${tag} commit=$(git rev-parse HEAD) version=${ver} deb_version=${ver}-1 arch=${arch} multiarch=${multiarch}"
+
+      - name: Build release CLI (x86-64-v3 + PGO) and C99 FFI libraries
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          sysroot="$(rustc --print sysroot)"
+          llvm_profdata="${sysroot}/lib/rustlib/${host_triple}/bin/llvm-profdata"
+          if [[ ! -x "${llvm_profdata}" ]]; then
+            flock "${RUSTUP_HOME:-$HOME/.rustup}/.llvm-tools.lock" \
+              bash -c 'test -x "$1" || rustup component add llvm-tools' _ "${llvm_profdata}"
+          fi
+          test -x "${llvm_profdata}"
+
+          target_dir="${RUNNER_TEMP}/subwirefec-release-target"
+          pgo_dir="${RUNNER_TEMP}/subwirefec-release-pgo"
+          rm -rf "${target_dir}" "${pgo_dir}"
+          mkdir -p "${target_dir}" "${pgo_dir}"
+
+          CARGO_TARGET_DIR="${pgo_dir}/gen" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${pgo_dir}/prof" \
+            cargo build --locked --profile release-pgo \
+            -p sub-wirefec-cli --bin sub-wirefec
+          "${pgo_dir}/gen/release-pgo/sub-wirefec" bench >/dev/null
+          "${llvm_profdata}" merge -o "${pgo_dir}/merged.profdata" "${pgo_dir}/prof"
+
+          CARGO_TARGET_DIR="${pgo_dir}/use" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${pgo_dir}/merged.profdata" \
+            cargo build --locked --profile release-pgo \
+            -p sub-wirefec-cli --bin sub-wirefec
+
+          # FFI libraries keep `--release` (panic=unwind) so `catch_unwind` boundaries work
+          CARGO_TARGET_DIR="${target_dir}" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3" \
+            cargo build --locked --release \
+            -p sub-wirefec-ffi
+          cp "${pgo_dir}/use/release-pgo/sub-wirefec" "${target_dir}/release/sub-wirefec"
+          rm -rf "${pgo_dir}"
+          echo "RELEASE_BIN_DIR=${target_dir}/release" >> "${GITHUB_ENV}"
+
+      - name: Run C99 FFI smoke test against built shared library
+        env:
+          UPSTREAM_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          smoke_dir="${RUNNER_TEMP}/subwirefec-c-smoke"
+          rm -rf "${smoke_dir}"
+          mkdir -p "${smoke_dir}/lib"
+          ver="${UPSTREAM_VERSION}"
+          major="${ver%%.*}"
+
+          soname="$(readelf -d "${RELEASE_BIN_DIR}/libsub_wirefec.so" | awk '/\(SONAME\)/ && !s { gsub(/^\[|\]$/, "", $NF); s = $NF } END { print s }')"
+          if [[ "${soname}" != "libsub_wirefec.so.${major}" ]]; then
+            echo "error: SONAME mismatch: got '${soname}', expected 'libsub_wirefec.so.${major}'" >&2
+            exit 1
+          fi
+
+          cp "${RELEASE_BIN_DIR}/libsub_wirefec.so" "${smoke_dir}/lib/libsub_wirefec.so.${ver}"
+          ln -s "libsub_wirefec.so.${ver}" "${smoke_dir}/lib/libsub_wirefec.so.${major}"
+          ln -s "libsub_wirefec.so.${major}" "${smoke_dir}/lib/libsub_wirefec.so"
+
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-wirefec-ffi/include \
+            -L"${smoke_dir}/lib" \
+            -Wl,-rpath,"${smoke_dir}/lib" \
+            -lsub_wirefec -lm \
+            -o "${smoke_dir}/smoke_c_ffi"
+
+          "${smoke_dir}/smoke_c_ffi"
+
+      - name: Build Debian packages
+        env:
+          UPSTREAM_VERSION: ${{ steps.meta.outputs.version }}
+          DEB_VERSION: ${{ steps.meta.outputs.deb_version }}
+          DEB_ARCH: ${{ steps.meta.outputs.arch }}
+          DEB_MULTIARCH: ${{ steps.meta.outputs.multiarch }}
+        run: |
+          set -euo pipefail
+          dist_dir="${RUNNER_TEMP}/subwirefec-dist"
+          sysroot_dir="${RUNNER_TEMP}/subwirefec-sysroot"
+          rm -rf "${dist_dir}" "${sysroot_dir}"
+          mkdir -p "${dist_dir}" "${sysroot_dir}"
+          packaging/build-debs.sh \
+            --out-dir "${dist_dir}" \
+            --bin-dir "${RELEASE_BIN_DIR}" \
+            --version "${UPSTREAM_VERSION}" \
+            --arch "${DEB_ARCH}" \
+            --multiarch "${DEB_MULTIARCH}"
+
+          # Assert exact 1-package-per-version provenance for all 3 packages.
+          ver="${DEB_VERSION}"
+          arch="${DEB_ARCH}"
+          major="${UPSTREAM_VERSION%%.*}"
+          expected=(
+            "sub-wirefec_${ver}_${arch}.deb"
+            "libsubwirefec${major}_${ver}_${arch}.deb"
+            "libsubwirefec-dev_${ver}_${arch}.deb"
+          )
+          actual_count="$(find "${dist_dir}" -maxdepth 1 -type f -name '*.deb' | wc -l)"
+          if [[ "${actual_count}" -ne "${#expected[@]}" ]]; then
+            echo "error: expected ${#expected[@]} .deb files, found ${actual_count}" >&2
+            exit 1
+          fi
+          for f in "${expected[@]}"; do
+            if [[ ! -f "${dist_dir}/${f}" ]]; then
+              echo "error: missing expected package ${f}" >&2
+              exit 1
+            fi
+            dpkg-deb -I "${dist_dir}/${f}"
+            dpkg-deb -c "${dist_dir}/${f}"
+          done
+
+          # Verify SONAME inside packaged shared library.
+          dpkg-deb -x "${dist_dir}/libsubwirefec${major}_${ver}_${arch}.deb" "${sysroot_dir}"
+          packaged_so="${sysroot_dir}/usr/lib/${DEB_MULTIARCH}/libsub_wirefec.so.${UPSTREAM_VERSION}"
+          packaged_soname="$(readelf -d "${packaged_so}" | awk '/\(SONAME\)/ && !s { gsub(/^\[|\]$/, "", $NF); s = $NF } END { print s }')"
+          if [[ "${packaged_soname}" != "libsub_wirefec.so.${major}" ]]; then
+            echo "error: packaged SONAME mismatch: got '${packaged_soname}', expected 'libsub_wirefec.so.${major}'" >&2
+            exit 1
+          fi
+          rm -rf "${sysroot_dir}"
+
+          (cd "${dist_dir}" && sha256sum -c SHA256SUMS)
+          echo "DIST_DIR=${dist_dir}" >> "${GITHUB_ENV}"
+
+      - name: Publish Debian packages to APT repository
+        env:
+          DEB_DEPLOY_SSH_KEY: ${{ secrets.DEB_DEPLOY_SSH_KEY }}
+          DEB_DEPLOY_KNOWN_HOSTS: ${{ secrets.DEB_DEPLOY_KNOWN_HOSTS }}
+          DEB_DEPLOY_HOST: ${{ secrets.DEB_DEPLOY_HOST }}
+          DEB_DEPLOY_USER: ${{ secrets.DEB_DEPLOY_USER }}
+          DEB_DEPLOY_REPO_DIR: ${{ vars.DEB_DEPLOY_REPO_DIR }}
+          DEB_DEPLOY_DIST: ${{ vars.DEB_DEPLOY_DIST }}
+          DEB_VERSION: ${{ steps.meta.outputs.deb_version }}
+          DEB_ARCH: ${{ steps.meta.outputs.arch }}
+          UPSTREAM_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DEB_DEPLOY_SSH_KEY}" || -z "${DEB_DEPLOY_HOST}" || -z "${DEB_DEPLOY_USER}" || -z "${DEB_DEPLOY_KNOWN_HOSTS}" ]]; then
+            echo "APT publish secrets not configured; skipping APT repository publication."
+            exit 0
+          fi
+
+          ssh_dir="${RUNNER_TEMP}/deb-deploy-ssh"
+          rm -rf "${ssh_dir}"
+          mkdir -p "${ssh_dir}"
+          chmod 0700 "${ssh_dir}"
+
+          key_file="${ssh_dir}/id_deploy"
+          kh_file="${RUNNER_TEMP}/deb-deploy-known-hosts"
+          printf '%s\n' "${DEB_DEPLOY_SSH_KEY}" > "${key_file}"
+          chmod 0600 "${key_file}"
+          printf '%s\n' "${DEB_DEPLOY_KNOWN_HOSTS}" > "${kh_file}"
+          chmod 0644 "${kh_file}"
+
+          port="${DEB_DEPLOY_PORT:-22}"
+          repo_dir="${DEB_DEPLOY_REPO_DIR:-/srv/repos/debian}"
+          incoming_dir="${repo_dir}/incoming"
+          dist="${DEB_DEPLOY_DIST:-trixie}"
+          major="${UPSTREAM_VERSION%%.*}"
+
+          for val in "${repo_dir}" "${dist}" "${DEB_ARCH}" "${DEB_VERSION}" "${major}"; do
+            if [[ ! "${val}" =~ ^[A-Za-z0-9._/+~:-]+$ ]]; then
+              echo "error: unsafe character in publish parameter '${val}'" >&2
+              exit 1
+            fi
+          done
+
+          ssh_opts=(
+            -i "${key_file}"
+            -o "Port=${port}"
+            -o "BatchMode=yes"
+            -o "StrictHostKeyChecking=yes"
+            -o "UserKnownHostsFile=${kh_file}"
+            -o "GlobalKnownHostsFile=/dev/null"
+            -o "ConnectTimeout=15"
+          )
+
+          # Prefer default address family; fall back to IPv6 (-6) if needed.
+          af_flag=()
+          if ! ssh "${ssh_opts[@]}" "${DEB_DEPLOY_USER}@${DEB_DEPLOY_HOST}" true 2>/dev/null; then
+            af_flag=(-6)
+            ssh "${af_flag[@]}" "${ssh_opts[@]}" "${DEB_DEPLOY_USER}@${DEB_DEPLOY_HOST}" true
+          fi
+
+          # Create an isolated per-run staging directory under incoming/ so concurrent
+          # workflows can never collide on shared filenames.
+          remote_stage="$(ssh "${af_flag[@]}" "${ssh_opts[@]}" "${DEB_DEPLOY_USER}@${DEB_DEPLOY_HOST}" \
+            "mktemp -d '${incoming_dir}/subwirefec.XXXXXX'")"
+          if [[ ! "${remote_stage}" =~ ^${incoming_dir}/subwirefec\.[A-Za-z0-9._-]+$ ]]; then
+            echo "error: unexpected remote staging path '${remote_stage}'" >&2
+            exit 1
+          fi
+          cleanup() {
+            if [[ -n "${remote_stage:-}" ]]; then
+              ssh "${af_flag[@]}" "${ssh_opts[@]}" "${DEB_DEPLOY_USER}@${DEB_DEPLOY_HOST}" \
+                "rm -rf '${remote_stage}'" || true
+            fi
+            rm -rf "${ssh_dir}" "${kh_file}"
+          }
+          trap cleanup EXIT
+
+          debs=(
+            "sub-wirefec_${DEB_VERSION}_${DEB_ARCH}.deb"
+            "libsubwirefec${major}_${DEB_VERSION}_${DEB_ARCH}.deb"
+            "libsubwirefec-dev_${DEB_VERSION}_${DEB_ARCH}.deb"
+          )
+
+          for deb in "${debs[@]}"; do
+            scp "${af_flag[@]}" "${ssh_opts[@]}" "${DIST_DIR}/${deb}" \
+              "${DEB_DEPLOY_USER}@${DEB_DEPLOY_HOST}:${remote_stage}/${deb}"
+          done
+
+          # Run fail-closed duplicate check, inclusion of all 3 packages, and export
+          # in one POSIX sh transaction protected by flock + reprepro --waitforlock 30.
+          ssh "${af_flag[@]}" "${ssh_opts[@]}" "${DEB_DEPLOY_USER}@${DEB_DEPLOY_HOST}" \
+            "sh -eu -s -- '${repo_dir}' '${dist}' '${DEB_ARCH}' '${DEB_VERSION}' '${remote_stage}' '${major}'" <<'REMOTE'
+          repo_dir="$1"
+          dist="$2"
+          arch="$3"
+          ver="$4"
+          stage="$5"
+          major="$6"
+          lockfile="${repo_dir}/incoming/.subwirefec-publish.lock"
+
+          run_publish() {
+              for pkg in "sub-wirefec" "libsubwirefec${major}" "libsubwirefec-dev"; do
+                  existing="$(reprepro --waitforlock 30 -b "${repo_dir}" list "${dist}" "${pkg}")"
+                  if printf '%s\n' "${existing}" | awk -v a="${arch}" -v v="${ver}" '
+                      $1 ~ ("\\|" a ":$") && $3 == v { found = 1 }
+                      END { exit(found ? 0 : 1) }
+                  '; then
+                      printf 'error: %s %s (%s) is already published in %s\n' "${pkg}" "${ver}" "${arch}" "${dist}" >&2
+                      exit 1
+                  fi
+              done
+
+              for deb in \
+                  "sub-wirefec_${ver}_${arch}.deb" \
+                  "libsubwirefec${major}_${ver}_${arch}.deb" \
+                  "libsubwirefec-dev_${ver}_${arch}.deb"; do
+                  reprepro --waitforlock 30 -b "${repo_dir}" includedeb "${dist}" "${stage}/${deb}"
+              done
+              reprepro --waitforlock 30 -b "${repo_dir}" export "${dist}"
+          }
+
+          if command -v flock >/dev/null 2>&1; then
+              exec 9>"${lockfile}"
+              flock -w 60 9
+          fi
+          run_publish
+          REMOTE
+
+          echo "Published ${#debs[@]} packages (${DEB_VERSION}, ${DEB_ARCH}) to ${dist}."
+
+      - name: Attach Debian packages and SHA256SUMS to Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          UPSTREAM_VERSION: ${{ steps.meta.outputs.version }}
+          DEB_VERSION: ${{ steps.meta.outputs.deb_version }}
+          DEB_ARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${API_TOKEN}" ]]; then
+            echo "Release token unavailable; skipping release asset upload."
+            exit 0
+          fi
+
+          python3 - "${DIST_DIR}" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          dist_dir = sys.argv[1]
+          api_url = os.environ["API_URL"].rstrip("/")
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          token = os.environ["API_TOKEN"]
+          ver = os.environ["DEB_VERSION"]
+          arch = os.environ["DEB_ARCH"]
+          major = os.environ["UPSTREAM_VERSION"].split(".", 1)[0]
+
+          headers = {
+              "Authorization": f"token {token}",
+              "Accept": "application/json",
+              "User-Agent": "SubWireFEC-Release-CI",
+          }
+
+          def api_req(method, url, body=None, content_type=None):
+              req_headers = dict(headers)
+              data = None
+              if body is not None:
+                  if isinstance(body, (dict, list)):
+                      data = json.dumps(body).encode("utf-8")
+                      req_headers["Content-Type"] = "application/json"
+                  else:
+                      data = body
+                      req_headers["Content-Type"] = content_type or "application/octet-stream"
+              req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as resp:
+                      raw = resp.read()
+                      return resp.status, json.loads(raw.decode("utf-8")) if raw else None
+              except urllib.error.HTTPError as exc:
+                  return exc.code, None
+
+          def download_sha256(asset):
+              url = asset.get("browser_download_url") or asset.get("url")
+              if not url:
+                  raise SystemExit(f"release asset {asset.get('name')} has no download URL")
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"token {token}",
+                      "Accept": "application/octet-stream",
+                      "User-Agent": "SubWireFEC-Release-CI",
+                  },
+                  method="GET",
+              )
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  h = hashlib.sha256()
+                  total = 0
+                  while True:
+                      chunk = resp.read(65536)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+                      total += len(chunk)
+                  return total, h.hexdigest()
+
+          tag_q = urllib.parse.quote(tag, safe="")
+          status, rel = api_req("GET", f"{api_url}/repos/{repo}/releases/tags/{tag_q}")
+          created_draft = False
+          if status == 404:
+              status, rel = api_req(
+                  "POST",
+                  f"{api_url}/repos/{repo}/releases",
+                  {
+                      "tag_name": tag,
+                      "name": f"SubWireFEC {tag}",
+                      "draft": True,
+                      "prerelease": "-" in tag,
+                  },
+              )
+              if status not in (200, 201) or not rel:
+                  raise SystemExit(f"failed to create release for {tag}: HTTP {status}")
+              created_draft = True
+          elif status != 200 or not rel:
+              raise SystemExit(f"failed to look up release {tag}: HTTP {status}")
+
+          rel_id = rel["id"]
+          upload_url_tpl = rel.get("upload_url") or ""
+          use_github_upload = "{?name" in upload_url_tpl
+          files = [
+              f"sub-wirefec_{ver}_{arch}.deb",
+              f"libsubwirefec{major}_{ver}_{arch}.deb",
+              f"libsubwirefec-dev_{ver}_{arch}.deb",
+              "SHA256SUMS",
+          ]
+
+          expected_hashes = {}
+          uploaded_ids = {}
+          is_draft = bool(created_draft or rel.get("draft"))
+
+          for name in files:
+              status, current = api_req("GET", f"{api_url}/repos/{repo}/releases/{rel_id}")
+              if status != 200 or not current:
+                  raise SystemExit(f"failed to read back release {tag}: HTTP {status}")
+              with open(os.path.join(dist_dir, name), "rb") as fh:
+                  payload = fh.read()
+              expected_sha = hashlib.sha256(payload).hexdigest()
+              expected_hashes[name] = (len(payload), expected_sha)
+              existing = next(
+                  (a for a in current.get("assets", []) if a["name"] == name),
+                  None,
+              )
+              if existing is not None:
+                  if not is_draft:
+                      dl_size, dl_sha = download_sha256(existing)
+                      if dl_size == len(payload) and dl_sha == expected_sha:
+                          print(f"Release asset already present with matching SHA-256: {name} ({dl_sha})")
+                          uploaded_ids[name] = existing.get("id")
+                          continue
+                      raise SystemExit(
+                          f"refusing to overwrite immutable asset {name} "
+                          f"(existing size={dl_size} sha256={dl_sha} != local size={len(payload)} sha256={expected_sha})"
+                      )
+                  if existing.get("size") == len(payload):
+                      print(f"Draft release asset already present with matching size: {name} ({len(payload)} B)")
+                      uploaded_ids[name] = existing.get("id")
+                      continue
+                  raise SystemExit(
+                      f"refusing to overwrite draft asset {name} "
+                      f"(existing size={existing.get('size')} != local size={len(payload)})"
+                  )
+
+              name_q = urllib.parse.quote(name, safe="")
+              if use_github_upload:
+                  upload_base = re.sub(r"\{\?.*\}$", "", upload_url_tpl)
+                  up_status, uploaded = api_req(
+                      "POST",
+                      f"{upload_base}?name={name_q}",
+                      body=payload,
+                      content_type="application/octet-stream",
+                  )
+              else:
+                  boundary = uuid.uuid4().hex
+                  multipart = (
+                      f"--{boundary}\r\n"
+                      f"Content-Disposition: form-data; name=\"attachment\"; filename=\"{name}\"\r\n"
+                      f"Content-Type: application/octet-stream\r\n\r\n"
+                  ).encode("utf-8") + payload + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                  up_status, uploaded = api_req(
+                      "POST",
+                      f"{api_url}/repos/{repo}/releases/{rel_id}/assets?name={name_q}",
+                      body=multipart,
+                      content_type=f"multipart/form-data; boundary={boundary}",
+                  )
+
+              if up_status not in (200, 201) or not uploaded:
+                  raise SystemExit(f"failed to upload release asset {name}: HTTP {up_status}")
+              status, verify = api_req("GET", f"{api_url}/repos/{repo}/releases/{rel_id}")
+              if status != 200 or not verify:
+                  raise SystemExit(f"failed to verify release asset {name}: HTTP {status}")
+              matched = next(
+                  (
+                      a
+                      for a in verify.get("assets", [])
+                      if a.get("id") == uploaded.get("id")
+                      and a.get("name") == name
+                      and a.get("size") == len(payload)
+                  ),
+                  None,
+              )
+              if matched is None:
+                  raise SystemExit(f"release asset metadata readback mismatch for {name}")
+              uploaded_ids[name] = uploaded.get("id")
+              print(f"Uploaded release asset: {name} ({len(payload)} B)")
+
+          # Publish draft BEFORE downloading browser_download_url for SHA-256 readback
+          # (Forgejo returns HTTP 404 on browser_download_url while a release is still draft).
+          if is_draft:
+              pub_status, published = api_req(
+                  "PATCH",
+                  f"{api_url}/repos/{repo}/releases/{rel_id}",
+                  {"draft": False},
+              )
+              if pub_status != 200 or not published or published.get("draft"):
+                  raise SystemExit(f"failed to publish draft release {tag}: HTTP {pub_status}")
+              print(f"Published release {tag} (id {rel_id})")
+
+          status, final_rel = api_req("GET", f"{api_url}/repos/{repo}/releases/{rel_id}")
+          if status != 200 or not final_rel:
+              raise SystemExit(f"failed to read back published release {tag}: HTTP {status}")
+          final_assets = {a["name"]: a for a in final_rel.get("assets", [])}
+          for name in files:
+              asset = final_assets.get(name)
+              if not asset:
+                  raise SystemExit(f"published release {tag} missing asset {name}")
+              exp_size, exp_sha = expected_hashes[name]
+              dl_size, dl_sha = download_sha256(asset)
+              if dl_size != exp_size or dl_sha != exp_sha:
+                  raise SystemExit(
+                      f"release asset SHA-256 readback mismatch for {name}: "
+                      f"got {dl_sha} ({dl_size} B), expected {exp_sha} ({exp_size} B)"
+                  )
+              print(f"Verified published release asset: {name} ({dl_size} B, sha256={dl_sha})")
+          PY
+
+      - name: Mirror release and assets to GitHub
+        if: success()
+        env:
+          GH_RELEASE_MIRROR_TOKEN: ${{ secrets.GH_RELEASE_MIRROR_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          CANONICAL_REPO: ${{ github.repository }}
+          GH_TARGET_REPO: sub-net/SubWireFEC
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_RELEASE_MIRROR_TOKEN:-}" ]; then
+            echo "GH_RELEASE_MIRROR_TOKEN not configured — skipping GitHub release mirror"
+            exit 0
+          fi
+          python3 - "${DIST_DIR}" <<'PY'
+          import hashlib
+          import http.client
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          token = os.environ["GH_RELEASE_MIRROR_TOKEN"]
+          tag = os.environ["RELEASE_TAG"]
+          gh_repo = os.environ["GH_TARGET_REPO"]
+          canonical = os.environ["CANONICAL_REPO"]
+
+          MAX_ATTEMPTS = 5
+          BACKOFF_SECS = (5, 10, 20, 40)
+          TRANSIENT_ERRORS = (
+              urllib.error.URLError,
+              http.client.HTTPException,
+              TimeoutError,
+              OSError,
+          )
+
+          files = []
+          for arg in sys.argv[1:]:
+              if os.path.isdir(arg):
+                  for entry in sorted(os.listdir(arg)):
+                      p = os.path.join(arg, entry)
+                      if os.path.isfile(p):
+                          files.append(p)
+              elif os.path.isfile(arg):
+                  files.append(arg)
+          if not files:
+              raise SystemExit("no release assets found to mirror to GitHub")
+
+          def is_retryable_status(status):
+              return status == 429 or (500 <= status <= 599)
+
+          class StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      old_host = urllib.parse.urlparse(req.full_url).hostname
+                      new_host = urllib.parse.urlparse(newurl).hostname
+                      if old_host != new_host:
+                          new_req.remove_header("Authorization")
+                  return new_req
+
+          dl_opener = urllib.request.build_opener(StripAuthRedirectHandler())
+
+          def gh_req_once(method, url, body=None, content_type="application/json"):
+              data = body
+              if isinstance(body, dict):
+                  data = json.dumps(body).encode("utf-8")
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              req.add_header("User-Agent", "sub-net-release-mirror")
+              if data is not None and content_type:
+                  req.add_header("Content-Type", content_type)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as resp:
+                      raw = resp.read().decode("utf-8", errors="replace")
+                      return resp.status, json.loads(raw) if raw else None
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode("utf-8", errors="replace")
+                  return e.code, raw
+
+          def gh_req(method, url, body=None, content_type="application/json", label=None):
+              op = label or f"{method} {url}"
+              last_err = None
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  try:
+                      st, res = gh_req_once(method, url, body=body, content_type=content_type)
+                  except TRANSIENT_ERRORS as exc:
+                      last_err = exc
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub API transient error on {op} (attempt {attempt}/{MAX_ATTEMPTS}: {exc}); "
+                              f"retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      raise SystemExit(
+                          f"GitHub API failed on {op} after {MAX_ATTEMPTS} attempts: {last_err}"
+                      )
+                  if is_retryable_status(st):
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub API HTTP {st} on {op} (attempt {attempt}/{MAX_ATTEMPTS}); "
+                              f"retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                  return st, res
+              raise SystemExit(f"GitHub API exhausted retries on {op}")
+
+          def download_asset_sha256(asset):
+              url = asset.get("url") or asset.get("browser_download_url")
+              if not url:
+                  return None, None
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  req = urllib.request.Request(url, method="GET")
+                  req.add_header("Authorization", f"Bearer {token}")
+                  req.add_header("Accept", "application/octet-stream")
+                  req.add_header("X-GitHub-Api-Version", "2022-11-28")
+                  req.add_header("User-Agent", "sub-net-release-mirror")
+                  try:
+                      with dl_opener.open(req, timeout=120) as resp:
+                          h = hashlib.sha256()
+                          total = 0
+                          while True:
+                              chunk = resp.read(65536)
+                              if not chunk:
+                                  break
+                              h.update(chunk)
+                              total += len(chunk)
+                          return total, h.hexdigest()
+                  except urllib.error.HTTPError as e:
+                      if is_retryable_status(e.code) and attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub asset verify HTTP {e.code} for {asset.get('name')} "
+                              f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      return None, None
+                  except TRANSIENT_ERRORS as exc:
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub asset verify transient error for {asset.get('name')} "
+                              f"(attempt {attempt}/{MAX_ATTEMPTS}: {exc}); retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      return None, None
+              return None, None
+
+          api = f"https://api.github.com/repos/{gh_repo}"
+          tag_q = urllib.parse.quote(tag, safe="")
+          st, rel = gh_req("GET", f"{api}/releases/tags/{tag_q}", label=f"lookup release {tag}")
+          if st == 404:
+              body_md = (
+                  f"Mirrored release `{tag}` of `{gh_repo.split('/')[-1]}`.\n\n---\n"
+                  f"Canonical release: <https://git.exil.es/{canonical}/releases/tag/{tag}>"
+              )
+              st, rel = gh_req(
+                  "POST",
+                  f"{api}/releases",
+                  {
+                      "tag_name": tag,
+                      "name": f"{gh_repo.split('/')[-1]} {tag}",
+                      "body": body_md,
+                      "draft": False,
+                      "prerelease": "-" in tag,
+                  },
+                  label=f"create release {tag}",
+              )
+              # If a previous attempt succeeded server-side before returning a transient 5xx,
+              # a subsequent POST returns 422 (already_exists); resolve idempotently via GET.
+              if st == 422:
+                  st, rel = gh_req(
+                      "GET",
+                      f"{api}/releases/tags/{tag_q}",
+                      label=f"re-lookup release {tag} after 422",
+                  )
+              if st not in (200, 201) or not isinstance(rel, dict):
+                  raise SystemExit(f"failed to create GitHub release {tag}: HTTP {st} {rel}")
+              print(f"Created/resolved GitHub release {gh_repo}@{tag} (id={rel['id']})")
+          elif st != 200 or not isinstance(rel, dict):
+              raise SystemExit(f"failed to query GitHub release {tag}: HTTP {st} {rel}")
+
+          rel_id = rel["id"]
+          for path in files:
+              name = os.path.basename(path)
+              with open(path, "rb") as fh:
+                  payload = fh.read()
+              expected_size = len(payload)
+              expected_sha = hashlib.sha256(payload).hexdigest()
+              name_q = urllib.parse.quote(name, safe="")
+              up_url = f"https://uploads.github.com/repos/{gh_repo}/releases/{rel_id}/assets?name={name_q}"
+
+              uploaded_ok = False
+              last_failure = ""
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  if attempt > 1:
+                      rst, current_rel = gh_req(
+                          "GET",
+                          f"{api}/releases/{rel_id}",
+                          label=f"refresh release {rel_id} before retry {attempt} of {name}",
+                      )
+                      if rst == 200 and isinstance(current_rel, dict):
+                          rel = current_rel
+
+                  existing = next(
+                      (a for a in rel.get("assets", []) if a.get("name") == name),
+                      None,
+                  )
+                  if existing is not None:
+                      if (
+                          existing.get("state") == "uploaded"
+                          and existing.get("size") == expected_size
+                      ):
+                          dl_size, dl_sha = download_asset_sha256(existing)
+                          if dl_size == expected_size and dl_sha == expected_sha:
+                              print(
+                                  f"Verified existing GitHub asset: {name} "
+                                  f"({expected_size} B, sha256={expected_sha})"
+                              )
+                              uploaded_ok = True
+                              break
+                      dst, dres = gh_req(
+                          "DELETE",
+                          f"{api}/releases/assets/{existing['id']}",
+                          label=f"delete stale GitHub asset {name} (id={existing['id']})",
+                      )
+                      if dst not in (200, 204, 404):
+                          raise SystemExit(
+                              f"failed to delete stale GitHub asset {name}: HTTP {dst} {dres}"
+                          )
+                      rel["assets"] = [
+                          a for a in rel.get("assets", []) if a.get("id") != existing.get("id")
+                      ]
+
+                  try:
+                      ust, ures = gh_req_once(
+                          "POST",
+                          up_url,
+                          body=payload,
+                          content_type="application/octet-stream",
+                      )
+                  except TRANSIENT_ERRORS as exc:
+                      last_failure = f"transient transport error: {exc}"
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub asset upload error for {name} "
+                              f"(attempt {attempt}/{MAX_ATTEMPTS}: {exc}); retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      break
+
+                  if (
+                      ust in (200, 201)
+                      and isinstance(ures, dict)
+                      and ures.get("size") == expected_size
+                      and ures.get("state", "uploaded") == "uploaded"
+                  ):
+                      rel.setdefault("assets", []).append(ures)
+                      print(f"Uploaded GitHub asset: {name} ({expected_size} B)")
+                      uploaded_ok = True
+                      break
+
+                  last_failure = f"HTTP {ust} {ures}"
+                  retryable = (
+                      is_retryable_status(ust)
+                      or ust == 422
+                      or ust in (200, 201)
+                  )
+                  if retryable and attempt < MAX_ATTEMPTS:
+                      delay = BACKOFF_SECS[attempt - 1]
+                      print(
+                          f"GitHub asset upload failed for {name} "
+                          f"(attempt {attempt}/{MAX_ATTEMPTS}: HTTP {ust}); retrying in {delay}s",
+                          file=sys.stderr,
+                      )
+                      time.sleep(delay)
+                      continue
+                  break
+
+              if not uploaded_ok:
+                  raise SystemExit(
+                      f"failed to upload GitHub asset {name} after {MAX_ATTEMPTS} attempts: {last_failure}"
+                  )
+          PY

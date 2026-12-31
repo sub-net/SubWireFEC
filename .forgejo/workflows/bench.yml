@@ -1,0 +1,17 @@
+name: Bench
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: linux-amd64
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run release benchmark
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --locked --release -p sub-wirefec-cli --bin sub-wirefec
+          ./target/release/sub-wirefec bench --json

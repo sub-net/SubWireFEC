@@ -1,0 +1,23 @@
+[package]
+name = "sub-wirefec-cli"
+description = "Command-line encoder, decoder, loss simulator, and benchmark tool for SubWireFEC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["fec", "network-coding", "reed-solomon", "raptorq", "cli"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "sub-wirefec"
+path = "src/main.rs"
+
+[features]
+default = ["simd"]
+simd = ["sub-wirefec-core/simd"]
+
+[dependencies]
+sub-wirefec-core = { path = "../sub-wirefec-core", features = ["std"] }

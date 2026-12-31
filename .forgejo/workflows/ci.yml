@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: subwirefec-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo fmt --all -- --check
+
+      - name: Check core (no_std zero-alloc, alloc, simd)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked --no-default-features -p sub-wirefec-core
+          cargo check --locked --features alloc -p sub-wirefec-core
+          cargo check --locked --features "std,simd" -p sub-wirefec-core
+
+      - name: Check bare-metal and wasm32 targets (when available)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          targets="$(rustup target list --installed 2>/dev/null || true)"
+          if printf '%s\n' "${targets}" | grep -Fx 'x86_64-unknown-none' >/dev/null; then
+            cargo check --locked --no-default-features -p sub-wirefec-core --target x86_64-unknown-none
+          else
+            echo "note: x86_64-unknown-none target not installed on runner; skipping bare-metal check"
+          fi
+          if printf '%s\n' "${targets}" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
+            cargo check --locked --no-default-features -p sub-wirefec-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-wirefec-wasm --target wasm32-unknown-unknown
+            cargo clippy --locked -p sub-wirefec-wasm --target wasm32-unknown-unknown -- -D warnings
+          else
+            echo "note: wasm32-unknown-unknown target not installed on runner; skipping wasm32 check"
+          fi
+
+      - name: Clippy
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test workspace, zero-alloc no_std, and SIMD
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --no-default-features -p sub-wirefec-core --no-fail-fast
+          cargo test --locked --workspace --no-fail-fast
+          cargo test --locked -p sub-wirefec-core --features "std,simd" --no-fail-fast
+
+      - name: Build release CLI and FFI artifacts
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          cargo build --locked --release -p sub-wirefec-cli --bin sub-wirefec
+          cargo build --locked --release -p sub-wirefec-ffi
+          echo "RELEASE_BIN_DIR=${target_dir}/release" >> "${GITHUB_ENV}"
+
+      - name: CLI smoke and benchmark
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP:-/tmp}/subwirefec-ci-cli"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+          cli="${RELEASE_BIN_DIR}/sub-wirefec"
+          "${cli}" simulate --packets 500 --loss 0.10 --json
+          "${cli}" bench --json
+          rm -rf "${work}"
+
+      - name: C99 FFI dynamic link smoke test
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP:-/tmp}/subwirefec-ci-c-smoke"
+          rm -rf "${work}"
+          mkdir -p "${work}/lib"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          major="${ver%%.*}"
+          soname="$(readelf -d "${RELEASE_BIN_DIR}/libsub_wirefec.so" | awk '/\(SONAME\)/ && !s { gsub(/^\[|\]$/, "", $NF); s = $NF } END { print s }')"
+          test "${soname}" = "libsub_wirefec.so.${major}"
+          cp "${RELEASE_BIN_DIR}/libsub_wirefec.so" "${work}/lib/libsub_wirefec.so.${ver}"
+          ln -s "libsub_wirefec.so.${ver}" "${work}/lib/libsub_wirefec.so.${major}"
+          ln -s "libsub_wirefec.so.${major}" "${work}/lib/libsub_wirefec.so"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-wirefec-ffi/include \
+            -L"${work}/lib" \
+            -Wl,-rpath,"${work}/lib" \
+            -lsub_wirefec -lm \
+            -o "${work}/smoke_c_ffi"
+          "${work}/smoke_c_ffi"
+          rm -rf "${work}"
+
+      - name: Build and verify Debian packages
+        run: |
+          set -euo pipefail
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          major="${ver%%.*}"
+          arch="$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)"
+          multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+          work="${RUNNER_TEMP:-/tmp}/subwirefec-ci-deb"
+          rm -rf "${work}"
+          mkdir -p "${work}/dist" "${work}/sysroot"
+          packaging/build-debs.sh \
+            --out-dir "${work}/dist" \
+            --bin-dir "${RELEASE_BIN_DIR}" \
+            --version "${ver}" \
+            --arch "${arch}" \
+            --multiarch "${multiarch}"
+          for pkg in \
+            "sub-wirefec_${ver}-1_${arch}.deb" \
+            "libsubwirefec${major}_${ver}-1_${arch}.deb" \
+            "libsubwirefec-dev_${ver}-1_${arch}.deb"; do
+            test -f "${work}/dist/${pkg}"
+          done
+          (cd "${work}/dist" && sha256sum -c SHA256SUMS)
+          dpkg-deb -x "${work}/dist/libsubwirefec${major}_${ver}-1_${arch}.deb" "${work}/sysroot"
+          dpkg-deb -x "${work}/dist/libsubwirefec-dev_${ver}-1_${arch}.deb" "${work}/sysroot"
+          if command -v pkg-config >/dev/null 2>&1; then
+            export PKG_CONFIG_PATH="${work}/sysroot/usr/lib/${multiarch}/pkgconfig"
+            test "$(pkg-config --modversion sub-wirefec)" = "${ver}"
+            cflags="$(pkg-config --define-variable=prefix="${work}/sysroot/usr" --cflags sub-wirefec)"
+            libs="$(pkg-config --define-variable=prefix="${work}/sysroot/usr" --libs sub-wirefec)"
+            # shellcheck disable=SC2086
+            cc -std=c99 -Wall -Wextra -Werror -pedantic \
+              packaging/smoke_c_ffi.c \
+              ${cflags} ${libs} -lm \
+              -Wl,-rpath,"${work}/sysroot/usr/lib/${multiarch}" \
+              -o "${work}/smoke_c_ffi_deb"
+            "${work}/smoke_c_ffi_deb"
+          fi
+          rm -rf "${work}"
