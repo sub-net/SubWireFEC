@@ -34,6 +34,21 @@ at most K + 32 distinct repair ESIs and 64 MiB of repair payload per block.
 - `crates/sub-wirefec-ffi`: C99 FFI (`libsub_wirefec.so.0`, `sub_wirefec.h`, `sub-wirefec.pc`).
 - `crates/sub-wirefec-wasm`: `wasm-bindgen` bindings for `wasm32-unknown-unknown`.
 
+## SIMD and benchmarks
+
+Rust 1.89 or newer is required for stable AVX-512 and GFNI intrinsics.
+The CLI enables `std` and `simd` by default. On x86-64 it detects GFNI,
+AVX-512, AVX2, SSE4.1/SSSE3 and SSE2 at runtime. CRC32C uses SSE4.2 with
+PCLMULQDQ folding for large inputs. Without `std`, the target features select
+the kernels at compile time. AArch64 uses NEON and WASM uses `+simd128`.
+Disable `simd` for the portable safe Rust implementation.
+
+`sub-wirefec bench --json` reports decimal GB/s of source bytes for block
+coding, delivered bytes for streaming, and input bytes for GF and CRC32C.
+RS and fountain decoding each recover four erasures from 20 sources.
+The streaming case inserts a later source and a two-symbol repair, then
+drains both symbols. The fountain encoder borrows its input until dropped.
+
 ## Build and Test
 
 ```sh

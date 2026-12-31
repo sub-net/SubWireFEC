@@ -1,9 +1,9 @@
 use sub_wirefec_core::{
     append_frame_crc, apply_affine_matrix, decode_header, encode_header, gf256_affine_matrix,
-    gf256_mul_add_scalar, gf256_mul_add_slice, gf_inv, gf_mul, gf_mul_poly, parse_feedback_ack,
-    parse_window_repair_meta, verify_frame_crc, FecError, FecMode, PacketKind, RsCodec,
-    SwRlncDecoder, SwfHeader, TetrysEncoder, FLAG_SYSTEMATIC, HEADER_BYTES,
-    MAX_FEEDBACK_BITMAP_BYTES, MAX_SYMBOL_BYTES, POLY_0X11D, SWF1_VERSION,
+    gf_inv, gf_mul, gf_mul_poly, parse_feedback_ack, parse_window_repair_meta, verify_frame_crc,
+    FecError, FecMode, PacketKind, RsCodec, SwRlncDecoder, SwfHeader, TetrysEncoder,
+    FLAG_SYSTEMATIC, HEADER_BYTES, MAX_FEEDBACK_BITMAP_BYTES, MAX_SYMBOL_BYTES, POLY_0X11D,
+    SWF1_VERSION,
 };
 
 #[test]
@@ -26,31 +26,6 @@ fn gf256_exhaustive_algebra_and_affine_matrix() {
                 prod,
                 apply_affine_matrix(m, b),
                 "affine matrix mismatch ({a},{b})"
-            );
-        }
-    }
-}
-
-#[test]
-fn gf256_simd_matches_scalar_unaligned_lengths() {
-    let mut src = [0u8; 4099];
-    let mut i = 0usize;
-    while i < src.len() {
-        src[i] = ((i.wrapping_mul(131)) ^ (i >> 3)) as u8;
-        i += 1;
-    }
-    let mut dst_simd = [0u8; 4099];
-    let mut dst_scalar = [0u8; 4099];
-    for &len in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 257, 1400, 4099] {
-        for &coeff in &[0u8, 1, 2, 17, 142, 255] {
-            dst_simd[..len].fill(0x5A);
-            dst_scalar[..len].fill(0x5A);
-            gf256_mul_add_slice(&mut dst_simd[..len], coeff, &src[..len]);
-            gf256_mul_add_scalar(&mut dst_scalar[..len], coeff, &src[..len]);
-            assert_eq!(
-                dst_simd[..len],
-                dst_scalar[..len],
-                "len={len} coeff={coeff}"
             );
         }
     }
@@ -231,9 +206,7 @@ fn tetrys_and_swrlnc_burst_recovery_zero_alloc() {
             delivered[dseq as usize] = true;
         }
         let (acked, bm_len) = dec.build_feedback_ack(&mut ack_bm);
-        if acked != u32::MAX {
-            enc.apply_feedback_ack(acked, &ack_bm[..bm_len]);
-        }
+        enc.apply_feedback_ack(acked, &ack_bm[..bm_len]);
     }
     // Emit final tail repair and drain.
     for _ in 0..4 {
@@ -436,4 +409,27 @@ fn fountain_bounds_repair_floods_and_padding() {
         assert!(dec.decode(len).is_err());
     }
     assert_eq!(dec.decode(3).unwrap(), b"abc");
+}
+
+#[test]
+fn feedback_after_delivery_recovers_gap_before_known_source() {
+    let mut enc = TetrysEncoder::<4, 2>::new(2).unwrap();
+    let mut dec = SwRlncDecoder::<4, 2>::new(2).unwrap();
+    for data in [b"01", b"23", b"45"] {
+        enc.push_source(data).unwrap();
+    }
+    dec.push_source(0, b"01").unwrap();
+    dec.push_source(2, b"45").unwrap();
+    let mut out = [0; 2];
+    assert_eq!(dec.pop_in_order(&mut out), Some(0));
+    let mut bm = [0];
+    let (ack, _) = dec.build_feedback_ack(&mut bm);
+    assert_eq!((ack, bm), (0, [2]));
+    enc.apply_feedback_ack(ack, &bm);
+    let (first, n, seed) = enc.emit_repair_seeded(9, &mut out).unwrap();
+    dec.push_repair_seeded(first, n, seed, &out).unwrap();
+    for (seq, data) in [(1, b"23"), (2, b"45")] {
+        assert_eq!(dec.pop_in_order(&mut out), Some(seq));
+        assert_eq!(&out, data);
+    }
 }

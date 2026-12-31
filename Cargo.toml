@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 license-file = "LICENSE"
 repository = "https://git.exil.es/algo/SubWireFEC"
 authors = ["Sub-Net e.U. <info@sub-net.at>", "SubWireFEC contributors"]

@@ -5,7 +5,7 @@
 
 use crate::error::FecError;
 use crate::format::MAX_RS_SHARDS;
-use crate::gf256::{gf256_mul_add_slice, gf_div, gf_inv, gf_mul};
+use crate::gf256::{gf256_mul_add_slice, gf256_mul_slice, gf_div, gf_inv, scale};
 
 /// Maximum stack-only `k` for zero-alloc [`RsCodec::decode_small_into`].
 pub const MAX_STACK_K: usize = 64;
@@ -58,8 +58,8 @@ impl RsCodec {
             return Err(FecError::InvalidArgument);
         }
         for (p, pbuf) in parity.iter_mut().enumerate() {
-            pbuf.fill(0);
-            for (c, dbuf) in data.iter().enumerate() {
+            gf256_mul_slice(pbuf, self.parity_coeff(p, 0), data[0]);
+            for (c, dbuf) in data.iter().enumerate().skip(1) {
                 gf256_mul_add_slice(pbuf, self.parity_coeff(p, c), dbuf);
             }
         }
@@ -80,88 +80,9 @@ impl RsCodec {
         if k > MAX_STACK_K {
             return Err(FecError::LimitExceeded);
         }
-        if shard_indices.len() < k || received.len() < k || out_data.len() != k {
-            return Err(FecError::NotEnoughSymbols);
-        }
-        let sym_len = received[0].len();
-        if received[..k].iter().any(|s| s.len() != sym_len)
-            || out_data.iter().any(|s| s.len() != sym_len)
-        {
-            return Err(FecError::InvalidArgument);
-        }
-        let n = self.total_shards();
-        let mut seen = [false; MAX_RS_SHARDS];
-        for &idx in &shard_indices[..k] {
-            let i = idx as usize;
-            if i >= n {
-                return Err(FecError::InvalidArgument);
-            }
-            if seen[i] {
-                return Err(FecError::DuplicateShard);
-            }
-            seen[i] = true;
-        }
-
-        // Build k x k matrix and invert in place (row ops mirrored on out_data).
         let mut mat = [[0u8; MAX_STACK_K]; MAX_STACK_K];
-        for r in 0..k {
-            let idx = shard_indices[r] as usize;
-            if idx < k {
-                mat[r][idx] = 1;
-            } else {
-                let p = idx - k;
-                for (c, cell) in mat[r].iter_mut().enumerate().take(k) {
-                    *cell = self.parity_coeff(p, c);
-                }
-            }
-            out_data[r].copy_from_slice(received[r]);
-        }
-
-        for col in 0..k {
-            let mut pivot = col;
-            while pivot < k && mat[pivot][col] == 0 {
-                pivot += 1;
-            }
-            if pivot == k {
-                return Err(FecError::NotEnoughSymbols);
-            }
-            if pivot != col {
-                mat.swap(pivot, col);
-                let (left, right) = out_data.split_at_mut(pivot);
-                left[col].swap_with_slice(right[0]);
-            }
-            let pv = mat[col][col];
-            if pv != 1 {
-                let inv = gf_inv(pv);
-                for slot in &mut mat[col][col..k] {
-                    *slot = gf_mul(*slot, inv);
-                }
-                for b in out_data[col].iter_mut() {
-                    *b = gf_mul(*b, inv);
-                }
-            }
-            for r in 0..k {
-                if r == col {
-                    continue;
-                }
-                let factor = mat[r][col];
-                if factor == 0 {
-                    continue;
-                }
-                for c in col..k {
-                    mat[r][c] ^= gf_mul(factor, mat[col][c]);
-                }
-                // Borrow both rows mutably safely via split.
-                if r < col {
-                    let (top, bot) = out_data.split_at_mut(col);
-                    gf256_mul_add_slice(top[r], factor, bot[0]);
-                } else {
-                    let (top, bot) = out_data.split_at_mut(r);
-                    gf256_mul_add_slice(bot[0], factor, top[col]);
-                }
-            }
-        }
-        Ok(())
+        self.validate_rows(shard_indices, received)?;
+        self.decode_rows(shard_indices, received, out_data, &mut mat[..k])
     }
 
     /// Alloc-enabled decoder supporting full `k <= 254`.
@@ -171,22 +92,24 @@ impl RsCodec {
         shard_indices: &[u8],
         received: &[&[u8]],
     ) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, FecError> {
-        use crate::gf256::gf256_mul_slice;
         use alloc::vec;
-        use alloc::vec::Vec;
+        let k = self.data_shards;
+        self.validate_rows(shard_indices, received)?;
+        let mut mat = vec![vec![0; k]; k];
+        let mut out = vec![vec![0; received[0].len()]; k];
+        self.decode_rows(shard_indices, received, &mut out, &mut mat)?;
+        Ok(out)
+    }
+
+    fn validate_rows(&self, shard_indices: &[u8], received: &[&[u8]]) -> Result<(), FecError> {
         let k = self.data_shards;
         if shard_indices.len() < k || received.len() < k {
             return Err(FecError::NotEnoughSymbols);
         }
-        let sym_len = received[0].len();
-        if received[..k].iter().any(|s| s.len() != sym_len) {
-            return Err(FecError::InvalidArgument);
-        }
-        let n = self.total_shards();
         let mut seen = [false; MAX_RS_SHARDS];
-        for &idx in &shard_indices[..k] {
+        for (&idx, sym) in shard_indices.iter().zip(received).take(k) {
             let i = idx as usize;
-            if i >= n {
+            if i >= self.total_shards() || sym.len() != received[0].len() {
                 return Err(FecError::InvalidArgument);
             }
             if seen[i] {
@@ -194,59 +117,38 @@ impl RsCodec {
             }
             seen[i] = true;
         }
-        let mut mat = vec![vec![0u8; k]; k];
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(k);
+        Ok(())
+    }
+
+    fn decode_rows<M: AsMut<[u8]>, D: AsMut<[u8]>>(
+        &self,
+        indices: &[u8],
+        received: &[&[u8]],
+        out: &mut [D],
+        mat: &mut [M],
+    ) -> Result<(), FecError> {
+        let k = self.data_shards;
+
+        if out.len() != k
+            || out
+                .iter_mut()
+                .any(|d| d.as_mut().len() != received[0].len())
+        {
+            return Err(FecError::InvalidArgument);
+        }
         for r in 0..k {
-            let idx = shard_indices[r] as usize;
+            let idx = indices[r] as usize;
+            let row = mat[r].as_mut();
             if idx < k {
-                mat[r][idx] = 1;
+                row[idx] = 1;
             } else {
-                let p = idx - k;
-                for (c, cell) in mat[r].iter_mut().enumerate().take(k) {
-                    *cell = self.parity_coeff(p, c);
+                for (c, cell) in row[..k].iter_mut().enumerate() {
+                    *cell = self.parity_coeff(idx - k, c);
                 }
             }
-            out.push(received[r].to_vec());
+            out[r].as_mut().copy_from_slice(received[r]);
         }
-        let mut tmp = vec![0u8; sym_len];
-        for col in 0..k {
-            let mut pivot = col;
-            while pivot < k && mat[pivot][col] == 0 {
-                pivot += 1;
-            }
-            if pivot == k {
-                return Err(FecError::NotEnoughSymbols);
-            }
-            if pivot != col {
-                mat.swap(pivot, col);
-                out.swap(pivot, col);
-            }
-            let pv = mat[col][col];
-            if pv != 1 {
-                let inv = gf_inv(pv);
-                for slot in &mut mat[col][col..k] {
-                    *slot = gf_mul(*slot, inv);
-                }
-                gf256_mul_slice(&mut tmp, inv, &out[col]);
-                out[col].copy_from_slice(&tmp);
-            }
-            for r in 0..k {
-                if r == col {
-                    continue;
-                }
-                let factor = mat[r][col];
-                if factor == 0 {
-                    continue;
-                }
-                let pivot_row = mat[col].clone();
-                for c in col..k {
-                    mat[r][c] ^= gf_mul(factor, pivot_row[c]);
-                }
-                let src = out[col].clone();
-                gf256_mul_add_slice(&mut out[r], factor, &src);
-            }
-        }
-        Ok(out)
+        solve(mat, out, k)
     }
 
     /// Helper checking Cauchy determinant invertibility formula.
@@ -254,4 +156,45 @@ impl RsCodec {
     pub const fn cauchy_check_div(a: u8, b: u8) -> u8 {
         gf_div(a, b)
     }
+}
+
+/// Gauss-Jordan on stack or heap rows. The caller owns the payload buffers,
+/// so pivot swaps must exchange bytes without permuting the output references.
+fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
+    mat: &mut [M],
+    rhs: &mut [D],
+    k: usize,
+) -> Result<(), FecError> {
+    for col in 0..k {
+        let pivot = (col..mat.len())
+            .find(|&r| mat[r].as_mut()[col] != 0)
+            .ok_or(FecError::NotEnoughSymbols)?;
+        if pivot != col {
+            mat.swap(pivot, col);
+            let (top, bottom) = rhs.split_at_mut(pivot);
+            top[col].as_mut().swap_with_slice(bottom[0].as_mut());
+        }
+        let (top, rest) = mat.split_at_mut(col);
+        let (pivot, bottom) = rest.split_first_mut().unwrap();
+        let pivot = &mut pivot.as_mut()[col..k];
+        let (above, rest) = rhs.split_at_mut(col);
+        let (data, below) = rest.split_first_mut().unwrap();
+        let data = data.as_mut();
+        let inv = gf_inv(pivot[0]);
+        scale(pivot, inv);
+        scale(data, inv);
+        for (row, dst) in top
+            .iter_mut()
+            .chain(bottom)
+            .zip(above.iter_mut().chain(below))
+        {
+            let row = &mut row.as_mut()[col..k];
+            let factor = row[0];
+            if factor != 0 {
+                gf256_mul_add_slice(row, factor, pivot);
+                gf256_mul_add_slice(dst.as_mut(), factor, data);
+            }
+        }
+    }
+    Ok(())
 }

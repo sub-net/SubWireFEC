@@ -3,7 +3,7 @@
 //! every other row. Evicting the oldest column therefore only drops its row.
 
 use crate::error::FecError;
-use crate::gf256::{gf256_mul_add_slice, gf_inv, gf_mul};
+use crate::gf256::{gf256_mul_add_slice, gf_inv, scale};
 use crate::{TetrysEncoder, MAX_SYMBOL_BYTES, MAX_WINDOW_SYMBOLS};
 
 pub struct SwRlncDecoder<const W: usize, const T: usize> {
@@ -51,6 +51,17 @@ impl<const W: usize, const T: usize> SwRlncDecoder<W, T> {
     }
 
     pub fn push_source(&mut self, seq: u32, symbol: &[u8]) -> Result<(), FecError> {
+        if symbol.len() != self.symbol_len {
+            return Err(FecError::InvalidArgument);
+        }
+        // In-order sources have no preceding dependencies to eliminate.
+        if seq == self.base_seq && !self.active[self.head] {
+            self.coeffs[self.head].fill(0);
+            self.coeffs[self.head][self.head] = 1;
+            self.data[self.head][..self.symbol_len].copy_from_slice(symbol);
+            self.active[self.head] = true;
+            return Ok(());
+        }
         self.push_repair_explicit(seq, &[1], symbol)
     }
 
@@ -172,11 +183,8 @@ impl<const W: usize, const T: usize> SwRlncDecoder<W, T> {
         }
         let Some((offset, p)) = pivot else { return };
         let inv = gf_inv(row[p]);
-        if inv != 1 {
-            for x in row.iter_mut().chain(rhs.iter_mut()) {
-                *x = gf_mul(*x, inv);
-            }
-        }
+        scale(&mut row, inv);
+        scale(rhs, inv);
         for i in 0..offset {
             let q = self.slot(i);
             let factor = self.coeffs[q][p];

@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::hint::black_box;
 use std::io::Read;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -218,39 +219,110 @@ fn cmd_simulate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_bench(args: &[String]) -> Result<(), String> {
-    let mut dst = vec![0x33u8; 1400];
-    let src = vec![0xA5u8; 1400];
-    let iters = 100_000usize;
-    let t0 = Instant::now();
-    for i in 0..iters {
-        gf256_mul_add_slice(&mut dst, ((i & 0xFE) | 1) as u8, &src);
+fn throughput(bytes: usize, iterations: usize, mut run: impl FnMut(usize)) -> f64 {
+    let start = Instant::now();
+    for i in 0..iterations {
+        run(i);
     }
-    let dt = t0.elapsed().as_secs_f64();
-    let gf_gb_s = ((src.len() * iters) as f64) / dt / 1e9;
+    (bytes * iterations) as f64 / start.elapsed().as_secs_f64().max(1e-9) / 1e9
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    use sub_wirefec_core::{crc32c, RaptorQDecoder, RaptorQEncoder};
+    const T: usize = 1400;
+    let mut dst = [0x33; T];
+    let src = [0xA5; T];
+    let gf = throughput(T, 100_000, |i| {
+        gf256_mul_add_slice(&mut dst, ((i & 0xFE) | 1) as u8, black_box(&src));
+        black_box(&dst);
+    });
+    let mut tail = [0; T + 4];
+    let unaligned = throughput(T - 3, 30_000, |i| {
+        gf256_mul_add_slice(&mut tail[1..], i as u8, black_box(&src[3..]));
+        black_box(&tail);
+    });
+    let crc = throughput(T, 30_000, |_| {
+        black_box(crc32c(black_box(&src)));
+    });
 
     let rs = RsCodec::new(20, 4).map_err(|e| e.to_string())?;
-    let data: Vec<Vec<u8>> = (0..20).map(|i| vec![i as u8; 1400]).collect();
-    let drefs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
-    let mut parity: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 1400]).collect();
-    let rs_iters = 5_000usize;
-    let t1 = Instant::now();
-    for _ in 0..rs_iters {
-        let mut prefs: Vec<&mut [u8]> = parity.iter_mut().map(|v| v.as_mut_slice()).collect();
-        rs.encode_into(&drefs, &mut prefs)
-            .map_err(|e| e.to_string())?;
+    let data: Vec<_> = (0..20).map(|i| vec![i as u8; T]).collect();
+    let refs: Vec<_> = data.iter().map(Vec::as_slice).collect();
+    let mut parity = vec![vec![0; T]; 4];
+    let mut prefs: Vec<_> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+    let encode = throughput(20 * T, 5_000, |_| {
+        rs.encode_into(black_box(&refs), &mut prefs).unwrap();
+        black_box(&prefs);
+    });
+    let indices: Vec<_> = (20..24).chain(4..20).collect();
+    let received: Vec<_> = parity
+        .iter()
+        .map(Vec::as_slice)
+        .chain(refs[4..].iter().copied())
+        .collect();
+    let mut out = vec![vec![0; T]; 20];
+    let mut outputs: Vec<_> = out.iter_mut().map(Vec::as_mut_slice).collect();
+    let decode = throughput(20 * T, 1_000, |_| {
+        rs.decode_small_into(&indices, black_box(&received), &mut outputs)
+            .unwrap();
+        black_box(&outputs);
+    });
+    if out != data {
+        return Err("RS benchmark recovery failed".into());
     }
-    let rs_dt = t1.elapsed().as_secs_f64();
-    let rs_gb_s = ((20 * 1400 * rs_iters) as f64) / rs_dt / 1e9;
 
+    let mut window = SwRlncDecoder::<32, T>::new(T).map_err(|e| e.to_string())?;
+    let mut symbol = [0; T];
+    let stream = throughput(2 * T, 20_000, |i| {
+        let seq = (2 * i) as u32;
+        window.push_source(seq + 1, black_box(&src)).unwrap();
+        window
+            .push_repair_seeded(seq, 2, i as u64, black_box(&src))
+            .unwrap();
+        for j in 0..2 {
+            assert_eq!(window.pop_in_order(&mut symbol), Some(seq + j));
+            black_box(&symbol);
+        }
+    });
+
+    let block = data.concat();
+    let enc = RaptorQEncoder::new(&block, T).map_err(|e| e.to_string())?;
+    let repair = throughput(block.len(), 4_000, |i| {
+        enc.encode_symbol(20 + i as u32, &mut symbol).unwrap();
+        black_box(&symbol);
+    });
+    let mut dec = RaptorQDecoder::new(20, T).map_err(|e| e.to_string())?;
+    for esi in 4..26 {
+        enc.encode_symbol(esi, &mut symbol).unwrap();
+        dec.push_symbol(esi, &symbol).unwrap();
+    }
+    if dec.decode(block.len()).map_err(|e| e.to_string())? != block {
+        return Err("fountain benchmark recovery failed".into());
+    }
+    let recover = throughput(block.len(), 500, |_| {
+        black_box(dec.decode(block.len()).unwrap());
+    });
+
+    let metrics = [
+        ("gf256_mul_add_gb_s", gf),
+        ("rs_20_4_encode_gb_s", encode),
+        ("gf256_unaligned_gb_s", unaligned),
+        ("crc32c_gb_s", crc),
+        ("rs_20_4_decode_gb_s", decode),
+        ("swrlnc_insert_slide_gb_s", stream),
+        ("raptorq_repair_gb_s", repair),
+        ("raptorq_decode_gb_s", recover),
+    ];
     if has_flag(args, "--json") {
-        println!(
-            "{{\"gf256_mul_add_gb_s\":{gf_gb_s:.3},\"rs_20_4_encode_gb_s\":{rs_gb_s:.3},\"guard\":{}}}",
-            dst[0]
-        );
+        print!("{{");
+        for (name, value) in metrics {
+            print!("\"{name}\":{value:.3},");
+        }
+        println!("\"guard\":{}}}", dst[0]);
     } else {
-        println!("gf256 mul_add (1400 B): {gf_gb_s:.3} GB/s");
-        println!("RS(20,4) encode (1400 B): {rs_gb_s:.3} GB/s");
+        for (name, value) in metrics {
+            println!("{} {value:.3} GB/s", name.trim_end_matches("_gb_s"));
+        }
     }
     Ok(())
 }

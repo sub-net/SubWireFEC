@@ -92,8 +92,8 @@ impl<const W: usize, const T: usize> TetrysEncoder<W, T> {
         Ok((first, run, seed))
     }
 
-    /// Emit SWF1 coefficient mode 0 over the entire span. Send the first
-    /// returned length bytes of `coeffs` with the symbol, including zeroes.
+    /// Return `(first_seq, span)` for SWF1 coefficient mode 0. Send
+    /// `coeffs[..span]` with the symbol, including zeroes for ACKed slots.
     pub fn emit_repair_explicit(
         &mut self,
         seed: u64,

@@ -1,0 +1,319 @@
+//! GF(256) row transforms. Source and destination are disjoint, or the input
+//! is loaded from the destination before the in-place store.
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) mod x86 {
+    use crate::gf256::{gf256_affine_matrix, scalar, LUTS};
+    use core::arch::x86_64::*;
+
+    static MATRICES: [u64; 256] = {
+        let mut a = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            a[i] = gf256_affine_matrix(i as u8);
+            i += 1;
+        }
+        a
+    };
+
+    // Compile-time constants on bare metal, cached CPUID results with std.
+    macro_rules! has {
+        ($isa:tt) => {{
+            #[cfg(feature = "std")]
+            {
+                std::is_x86_feature_detected!($isa)
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                cfg!(target_feature = $isa)
+            }
+        }};
+    }
+    pub(crate) use has;
+
+    pub(super) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
+        // SAFETY: each call checks all required CPU features. The kernels
+        // operate on complete unaligned chunks of disjoint slices or in place.
+        unsafe {
+            if has!("gfni") {
+                if has!("avx512f") && has!("avx512bw") && has!("avx512vl") {
+                    gfni512::<ADD>(dst, c, src);
+                } else {
+                    gfni128::<ADD>(dst, c, src);
+                }
+            } else if has!("avx2") && dst.len() >= 32 {
+                avx2::<ADD>(dst, c, src);
+            } else if has!("ssse3") && has!("sse4.1") {
+                shuffle128::<ADD>(dst, c, src);
+            } else {
+                sse2::<ADD>(dst, c, src);
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+    unsafe fn gfni512<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+        let matrix = _mm512_set1_epi64(MATRICES[c as usize] as i64);
+        assert!(src.is_none_or(|s| s.len() >= dst.len()));
+        // SAFETY: dispatch established AVX-512F/BW/VL and GFNI. For each
+        // disjoint chunk, unaligned accesses cover only its valid bytes.
+        // Partial loads/stores mask out the tail. None reuses d before writing.
+        unsafe {
+            let mut i = 0;
+            while i + 64 <= dst.len() {
+                let d = dst.as_mut_ptr().add(i);
+                let s = src.map_or(d.cast_const(), |s| s.as_ptr().add(i));
+                let x = _mm512_loadu_si512(s.cast());
+                let mut y = _mm512_gf2p8affine_epi64_epi8::<0>(x, matrix);
+                if ADD {
+                    y = _mm512_xor_si512(y, _mm512_loadu_si512(d.cast()));
+                }
+                _mm512_storeu_si512(d.cast(), y);
+                i += 64;
+            }
+            if i < dst.len() {
+                let mask = (1u64 << (dst.len() - i)) - 1;
+                let d = dst.as_mut_ptr().add(i);
+                let s = src.map_or(d.cast_const(), |s| s.as_ptr().add(i));
+                let x = _mm512_maskz_loadu_epi8(mask, s.cast());
+                let mut y = _mm512_gf2p8affine_epi64_epi8::<0>(x, matrix);
+                if ADD {
+                    y = _mm512_xor_si512(y, _mm512_maskz_loadu_epi8(mask, d.cast()));
+                }
+                _mm512_mask_storeu_epi8(d.cast(), mask, y);
+            }
+        }
+    }
+
+    // Share unaligned access and tail handling between 128- and 256-bit paths.
+    macro_rules! rows {
+        ($dst:ident,$src:ident,$c:ident,$width:literal,$load:ident,$store:ident,$xor:ident, |$x:ident| $product:expr) => {{
+            assert!($src.is_none_or(|s| s.len() >= $dst.len()));
+            let mut i = 0;
+            while i + $width <= $dst.len() {
+                // SAFETY: each target_feature caller is dispatched above. The
+                // loop bounds both unaligned vectors. The optional source is
+                // disjoint, otherwise the load precedes the in-place store.
+                unsafe {
+                    let d = $dst.as_mut_ptr().add(i);
+                    let s = $src.map_or(d.cast_const(), |s| s.as_ptr().add(i));
+                    let $x = $load(s.cast());
+                    let mut y = $product;
+                    if ADD {
+                        y = $xor(y, $load(d.cast()));
+                    }
+                    $store(d.cast(), y);
+                }
+                i += $width;
+            }
+            scalar::<ADD>(&mut $dst[i..], $c, $src.map(|s| &s[i..]));
+        }};
+    }
+
+    #[target_feature(enable = "gfni")]
+    unsafe fn gfni128<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+        let m = _mm_set1_epi64x(MATRICES[c as usize] as i64);
+        rows!(
+            dst,
+            src,
+            c,
+            16,
+            _mm_loadu_si128,
+            _mm_storeu_si128,
+            _mm_xor_si128,
+            |x| _mm_gf2p8affine_epi64_epi8::<0>(x, m)
+        );
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+        let (lo, hi) = &LUTS[c as usize];
+        // SAFETY: AVX2 checked by dispatch. Read-only 16-byte tables are
+        // separate from the destination and loadu has no alignment requirement.
+        let (l, h) = unsafe {
+            (
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(lo.as_ptr().cast())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(hi.as_ptr().cast())),
+            )
+        };
+        let mask = _mm256_set1_epi8(15);
+        rows!(
+            dst,
+            src,
+            c,
+            32,
+            _mm256_loadu_si256,
+            _mm256_storeu_si256,
+            _mm256_xor_si256,
+            |x| _mm256_xor_si256(
+                _mm256_shuffle_epi8(l, _mm256_and_si256(x, mask)),
+                _mm256_shuffle_epi8(h, _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask))
+            )
+        );
+    }
+
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn shuffle128<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+        let (lo, hi) = &LUTS[c as usize];
+        // SAFETY: SSSE3/SSE4.1 checked by dispatch. Both read-only tables are
+        // 16 bytes, disjoint from dst and loaded without alignment requirements.
+        let (l, h) = unsafe {
+            (
+                _mm_loadu_si128(lo.as_ptr().cast()),
+                _mm_loadu_si128(hi.as_ptr().cast()),
+            )
+        };
+        let mask = _mm_set1_epi8(15);
+        rows!(
+            dst,
+            src,
+            c,
+            16,
+            _mm_loadu_si128,
+            _mm_storeu_si128,
+            _mm_xor_si128,
+            |x| _mm_xor_si128(
+                _mm_shuffle_epi8(l, _mm_and_si128(x, mask)),
+                _mm_shuffle_epi8(h, _mm_and_si128(_mm_srli_epi16::<4>(x), mask))
+            )
+        );
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn sse2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+        // Without PSHUFB, multiply 16 lanes by repeated doubling modulo 0x11d.
+        let zero = _mm_setzero_si128();
+        let poly = _mm_set1_epi8(0x1d);
+        rows!(
+            dst,
+            src,
+            c,
+            16,
+            _mm_loadu_si128,
+            _mm_storeu_si128,
+            _mm_xor_si128,
+            |x| {
+                let mut acc = zero;
+                let mut v = x;
+                let mut bits = c;
+                while bits != 0 {
+                    if bits & 1 != 0 {
+                        acc = _mm_xor_si128(acc, v);
+                    }
+                    v = _mm_xor_si128(
+                        _mm_add_epi8(v, v),
+                        _mm_and_si128(_mm_cmpgt_epi8(zero, v), poly),
+                    );
+                    bits >>= 1;
+                }
+                acc
+            }
+        );
+    }
+    #[cfg(all(test, feature = "std"))]
+    #[test]
+    fn simd_parity_all_host_kernels_exhaustive() {
+        let src: [u8; 331] = core::array::from_fn(|i| i as u8);
+        let src = &src[1..];
+        for c in 0..=255 {
+            let mut expected = [0; 330];
+            for (x, y) in src.iter().zip(&mut expected) {
+                *y = crate::gf_mul_poly(c, *x, crate::POLY_0X11D);
+            }
+            macro_rules! check {
+                ($kernel:ident, $enabled:expr) => {
+                    if $enabled {
+                        let mut out = [0x67; 332];
+                        // SAFETY: each invocation checks its CPU features.
+                        // Both unaligned ranges have 330 bytes. In-place scale
+                        // reads before writing and add has disjoint buffers.
+                        unsafe {
+                            out[1..331].copy_from_slice(src);
+                            $kernel::<false>(&mut out[1..331], c, None);
+                            assert_eq!(&out[1..331], &expected, stringify!($kernel));
+                            $kernel::<true>(&mut out[1..331], c, Some(src));
+                        }
+                        assert_eq!(&out[1..331], &[0; 330]);
+                        assert_eq!((out[0], out[331]), (0x67, 0x67));
+                    }
+                };
+            }
+            check!(sse2, has!("sse2"));
+            check!(shuffle128, has!("ssse3") && has!("sse4.1"));
+            check!(avx2, has!("avx2"));
+            check!(gfni128, has!("gfni"));
+            check!(
+                gfni512,
+                has!("gfni") && has!("avx512f") && has!("avx512bw") && has!("avx512vl")
+            );
+        }
+    }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
+    x86::transform::<ADD>(dst, c, src)
+}
+
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) fn transform<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    use core::arch::aarch64::*;
+    #[cfg(target_arch = "wasm32")]
+    use core::arch::wasm32::*;
+    let (lo, hi) = &crate::gf256::LUTS[c as usize];
+    assert!(src.is_none_or(|s| s.len() >= dst.len()));
+    let mut i = 0;
+    // SAFETY: cfg guarantees NEON or simd128. Tables and each complete chunk
+    // have 16 readable bytes. All loads/stores allow unaligned data. Only dst
+    // is written, disjoint from src or loaded in place before the store.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        let (l, h) = (vld1q_u8(lo.as_ptr()), vld1q_u8(hi.as_ptr()));
+        #[cfg(target_arch = "wasm32")]
+        let (l, h) = (v128_load(lo.as_ptr().cast()), v128_load(hi.as_ptr().cast()));
+        while i + 16 <= dst.len() {
+            let d = dst.as_mut_ptr().add(i);
+            let s = src.map_or(d.cast_const(), |s| s.as_ptr().add(i));
+            #[cfg(target_arch = "aarch64")]
+            {
+                let x = vld1q_u8(s);
+                let mut y = veorq_u8(
+                    vqtbl1q_u8(l, vandq_u8(x, vdupq_n_u8(15))),
+                    vqtbl1q_u8(h, vshrq_n_u8::<4>(x)),
+                );
+                if ADD {
+                    y = veorq_u8(y, vld1q_u8(d));
+                }
+                vst1q_u8(d, y);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let x = v128_load(s.cast());
+                let mut y = v128_xor(
+                    u8x16_swizzle(l, v128_and(x, u8x16_splat(15))),
+                    u8x16_swizzle(h, u8x16_shr(x, 4)),
+                );
+                if ADD {
+                    y = v128_xor(y, v128_load(d.cast()));
+                }
+                v128_store(d.cast(), y);
+            }
+            i += 16;
+        }
+    }
+    crate::gf256::scalar::<ADD>(&mut dst[i..], c, src.map(|s| &s[i..]));
+    true
+}
+
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+pub(crate) fn transform<const ADD: bool>(_: &mut [u8], _: u8, _: Option<&[u8]>) -> bool {
+    false
+}

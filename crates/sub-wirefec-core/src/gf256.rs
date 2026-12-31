@@ -137,140 +137,79 @@ pub const fn apply_affine_matrix(m: u64, x: u8) -> u8 {
     out
 }
 
-/// Compute `dst[i] ^= coeff * src[i]` over `GF(2^8)` (`0x11D`).
-///
-/// Uses split-nibble SIMD kernels when `--features simd` and target vector ISA are enabled,
-/// producing bytes bit-for-bit identical to [`gf256_mul_add_scalar`].
+type Nibbles = ([u8; 16], [u8; 16]);
+pub(crate) static LUTS: [Nibbles; 256] = {
+    let mut tables = [([0; 16], [0; 16]); 256];
+    let mut i = 0;
+    while i < 256 {
+        tables[i] = build_nibble_luts(i as u8);
+        i += 1;
+    }
+    tables
+};
+
+/// Compute `dst[i] ^= coeff * src[i]` over the common prefix.
 #[inline]
 pub fn gf256_mul_add_slice(dst: &mut [u8], coeff: u8, src: &[u8]) {
     let n = dst.len().min(src.len());
-    if coeff == 0 || n == 0 {
-        return;
-    }
-    if coeff == 1 {
-        for i in 0..n {
-            dst[i] ^= src[i];
-        }
-        return;
-    }
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        // Safety: guarded by cfg(target_feature = "avx2") and min length `n`.
-        unsafe { gf256_mul_add_avx2(&mut dst[..n], coeff, &src[..n]) };
-        return;
-    }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-    {
-        unsafe { gf256_mul_add_neon(&mut dst[..n], coeff, &src[..n]) };
-        return;
-    }
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        gf256_mul_add_wasm128(&mut dst[..n], coeff, &src[..n]);
-        return;
-    }
-    #[allow(unreachable_code)]
-    gf256_mul_add_scalar(&mut dst[..n], coeff, &src[..n]);
+    transform::<true>(&mut dst[..n], coeff, Some(&src[..n]));
 }
 
-/// Scalar portable `dst[i] ^= coeff * src[i]` over `GF(2^8)` (`0x11D`).
-#[inline]
-pub fn gf256_mul_add_scalar(dst: &mut [u8], coeff: u8, src: &[u8]) {
-    let n = dst.len().min(src.len());
-    if coeff == 0 {
-        return;
-    }
-    let (lo, hi) = build_nibble_luts(coeff);
-    for i in 0..n {
-        let x = src[i];
-        dst[i] ^= lo[(x & 0x0F) as usize] ^ hi[(x >> 4) as usize];
-    }
-}
-
-/// Compute `dst[i] = coeff * src[i]` over `GF(2^8)` (`0x11D`).
+/// Compute `dst[i] = coeff * src[i]` over the common prefix.
 #[inline]
 pub fn gf256_mul_slice(dst: &mut [u8], coeff: u8, src: &[u8]) {
     let n = dst.len().min(src.len());
-    dst[..n].fill(0);
-    gf256_mul_add_slice(&mut dst[..n], coeff, &src[..n]);
+    transform::<false>(&mut dst[..n], coeff, Some(&src[..n]));
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
-#[target_feature(enable = "avx2")]
-unsafe fn gf256_mul_add_avx2(dst: &mut [u8], coeff: u8, src: &[u8]) {
-    use core::arch::x86_64::*;
-    let (lo, hi) = build_nibble_luts(coeff);
-    let lo128 = _mm_loadu_si128(lo.as_ptr() as *const __m128i);
-    let hi128 = _mm_loadu_si128(hi.as_ptr() as *const __m128i);
-    let lo_tbl = _mm256_broadcastsi128_si256(lo128);
-    let hi_tbl = _mm256_broadcastsi128_si256(hi128);
-    let mask = _mm256_set1_epi8(0x0F);
-
-    let mut i = 0usize;
-    while i + 32 <= dst.len() {
-        let s = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-        let d = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
-        let s_lo = _mm256_and_si256(s, mask);
-        let s_hi = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask);
-        let prod = _mm256_xor_si256(
-            _mm256_shuffle_epi8(lo_tbl, s_lo),
-            _mm256_shuffle_epi8(hi_tbl, s_hi),
-        );
-        _mm256_storeu_si256(
-            dst.as_mut_ptr().add(i) as *mut __m256i,
-            _mm256_xor_si256(d, prod),
-        );
-        i += 32;
-    }
-    if i < dst.len() {
-        gf256_mul_add_scalar(&mut dst[i..], coeff, &src[i..]);
+/// Scale a pivot row without copying or aliasing a second slice.
+#[inline]
+pub(crate) fn scale(dst: &mut [u8], coeff: u8) {
+    if coeff != 1 {
+        transform::<false>(dst, coeff, None);
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-#[target_feature(enable = "neon")]
-unsafe fn gf256_mul_add_neon(dst: &mut [u8], coeff: u8, src: &[u8]) {
-    use core::arch::aarch64::*;
-    let (lo, hi) = build_nibble_luts(coeff);
-    let lo_tbl = vld1q_u8(lo.as_ptr());
-    let hi_tbl = vld1q_u8(hi.as_ptr());
-    let mask = vdupq_n_u8(0x0F);
-
-    let mut i = 0usize;
-    while i + 16 <= dst.len() {
-        let s = vld1q_u8(src.as_ptr().add(i));
-        let d = vld1q_u8(dst.as_ptr().add(i));
-        let s_lo = vandq_u8(s, mask);
-        let s_hi = vshrq_n_u8(s, 4);
-        let prod = veorq_u8(vqtbl1q_u8(lo_tbl, s_lo), vqtbl1q_u8(hi_tbl, s_hi));
-        vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(d, prod));
-        i += 16;
+// None means the input is the old destination, never an aliased reference.
+#[inline]
+fn transform<const ADD: bool>(dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
+    if coeff == 0 {
+        if !ADD {
+            dst.fill(0);
+        }
+        return;
     }
-    if i < dst.len() {
-        gf256_mul_add_scalar(&mut dst[i..], coeff, &src[i..]);
+    if coeff == 1 {
+        if let Some(src) = src {
+            if ADD {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d ^= s;
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        return;
     }
+    #[cfg(feature = "simd")]
+    if dst.len() >= 16 && crate::simd::transform::<ADD>(dst, coeff, src) {
+        return;
+    }
+    scalar::<ADD>(dst, coeff, src);
 }
 
-#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-fn gf256_mul_add_wasm128(dst: &mut [u8], coeff: u8, src: &[u8]) {
-    use core::arch::wasm32::*;
-    let (lo, hi) = build_nibble_luts(coeff);
-    // Safety: fixed 16-byte stack arrays.
-    let lo_tbl = unsafe { v128_load(lo.as_ptr() as *const v128) };
-    let hi_tbl = unsafe { v128_load(hi.as_ptr() as *const v128) };
-    let mask = u8x16_splat(0x0F);
+/// Portable reference implementation.
+pub fn gf256_mul_add_scalar(dst: &mut [u8], coeff: u8, src: &[u8]) {
+    let n = dst.len().min(src.len());
+    scalar::<true>(&mut dst[..n], coeff, Some(&src[..n]));
+}
 
-    let mut i = 0usize;
-    while i + 16 <= dst.len() {
-        let s = unsafe { v128_load(src.as_ptr().add(i) as *const v128) };
-        let d = unsafe { v128_load(dst.as_ptr().add(i) as *const v128) };
-        let s_lo = v128_and(s, mask);
-        let s_hi = v128_and(u16x8_shr(s, 4), mask);
-        let prod = v128_xor(u8x16_swizzle(lo_tbl, s_lo), u8x16_swizzle(hi_tbl, s_hi));
-        unsafe { v128_store(dst.as_mut_ptr().add(i) as *mut v128, v128_xor(d, prod)) };
-        i += 16;
-    }
-    if i < dst.len() {
-        gf256_mul_add_scalar(&mut dst[i..], coeff, &src[i..]);
+#[inline]
+pub(crate) fn scalar<const ADD: bool>(dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
+    let (lo, hi) = &LUTS[coeff as usize];
+    for (i, d) in dst.iter_mut().enumerate() {
+        let x = src.map_or(*d, |s| s[i]);
+        let product = lo[(x & 15) as usize] ^ hi[(x >> 4) as usize];
+        *d = if ADD { *d ^ product } else { product };
     }
 }
