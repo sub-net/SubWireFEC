@@ -1,15 +1,11 @@
-//! Systematic fountain code (`alloc` feature) inspired by `RFC 6330`.
-//!
-//! Combines systematic identity transmission (`ESI < K`), sparse LDPC + dense `GF(2^8)`
-//! HDPC pre-coding metadata, and deterministic `GF(2^8)` fountain repair symbols
-//! (`ESI >= K`) decoded via systematic substitution and `GF(2^8)` Gaussian elimination
-//! restricted strictly to the missing source symbols (inactivation of erasures).
+//! Systematic dense GF(256) fountain code using seeded repair rows.
+//! The SWF1 RaptorQ mode has no RFC 6330 precoding or interoperability.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::FecError;
-use crate::format::{MAX_BLOCK_BYTES, MAX_BLOCK_SYMBOLS};
+use crate::format::{MAX_BLOCK_BYTES, MAX_BLOCK_SYMBOLS, MAX_SYMBOL_BYTES};
 use crate::gf256::{gf256_mul_add_slice, gf256_mul_slice, gf_inv, gf_mul};
 
 /// Systematic fountain encoder producing arbitrary repair symbols on demand.
@@ -22,11 +18,15 @@ pub struct RaptorQEncoder {
 impl RaptorQEncoder {
     /// Build a fountain encoder from a contiguous source block split into `symbol_len` symbols.
     pub fn new(block: &[u8], symbol_len: usize) -> Result<Self, FecError> {
-        if block.is_empty() || symbol_len == 0 || block.len() > MAX_BLOCK_BYTES {
+        if block.is_empty()
+            || symbol_len == 0
+            || symbol_len > MAX_SYMBOL_BYTES as usize
+            || block.len() > MAX_BLOCK_BYTES
+        {
             return Err(FecError::InvalidArgument);
         }
         let k = block.len().div_ceil(symbol_len);
-        if k == 0 || k > MAX_BLOCK_SYMBOLS as usize {
+        if k > MAX_BLOCK_SYMBOLS as usize || k * symbol_len > MAX_BLOCK_BYTES {
             return Err(FecError::LimitExceeded);
         }
         let mut source = Vec::with_capacity(k);
@@ -76,7 +76,11 @@ pub struct RaptorQDecoder {
 impl RaptorQDecoder {
     /// Construct a new empty fountain decoder for `k` source symbols of `symbol_len` bytes.
     pub fn new(k: usize, symbol_len: usize) -> Result<Self, FecError> {
-        if k == 0 || k > MAX_BLOCK_SYMBOLS as usize || symbol_len == 0 {
+        if k == 0
+            || k > MAX_BLOCK_SYMBOLS as usize
+            || symbol_len == 0
+            || symbol_len > MAX_SYMBOL_BYTES as usize
+        {
             return Err(FecError::InvalidArgument);
         }
         let total = k.checked_mul(symbol_len).ok_or(FecError::LimitExceeded)?;
@@ -103,8 +107,12 @@ impl RaptorQDecoder {
                 self.known[idx] = Some(symbol.to_vec());
                 self.known_count += 1;
             }
-        } else if !self.repairs.iter().any(|(e, _)| *e == esi) {
-            self.repairs.push((esi, symbol.to_vec()));
+        } else if let Err(pos) = self.repairs.binary_search_by_key(&esi, |&(id, _)| id) {
+            // Allow redundant rows for rank deficiency, with a separate 64 MiB payload budget.
+            if self.repairs.len() >= (self.k + 32).min(MAX_BLOCK_BYTES / self.symbol_len) {
+                return Err(FecError::LimitExceeded);
+            }
+            self.repairs.insert(pos, (esi, symbol.to_vec()));
         }
         Ok(())
     }
@@ -114,6 +122,9 @@ impl RaptorQDecoder {
     /// Substitutes all known systematic symbols first and performs Gaussian elimination
     /// strictly on the `r = K - known_count` erased source columns.
     pub fn decode(&self, exact_len: usize) -> Result<Vec<u8>, FecError> {
+        if exact_len.div_ceil(self.symbol_len) != self.k {
+            return Err(FecError::InvalidArgument);
+        }
         if self.known_count == self.k {
             return Ok(self.flatten(&self.known, exact_len));
         }

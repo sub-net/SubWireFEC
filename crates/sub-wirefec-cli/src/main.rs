@@ -2,19 +2,20 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use sub_wirefec_core::{
-    decode_header, encode_header, gf256_mul_add_slice, FecMode, PacketKind, RaptorQDecoder,
-    RaptorQEncoder, RsCodec, SwRlncDecoder, SwfHeader, TetrysEncoder, FLAG_SYSTEMATIC,
-    HEADER_BYTES, SWF1_VERSION,
+    append_frame_crc, decode_header, encode_header, gf256_mul_add_slice, verify_frame_crc, FecMode,
+    PacketKind, RsCodec, SwRlncDecoder, SwfHeader, TetrysEncoder, FLAG_SYSTEMATIC, HEADER_BYTES,
+    MAX_BLOCK_BYTES, MAX_BLOCK_SYMBOLS, MAX_SYMBOL_BYTES, SWF1_VERSION,
 };
 
 fn usage() {
     eprintln!(
         "Usage:
-  sub-wirefec encode --input FILE --output FILE [--k N] [--r N] [--symbol-len N]
+  sub-wirefec encode --input FILE --output FILE [--symbol-len N]
   sub-wirefec decode --input FILE --output FILE
   sub-wirefec info --input FILE [--json]
   sub-wirefec simulate [--packets N] [--loss FLOAT] [--json]
@@ -37,15 +38,30 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-fn cmd_encode(args: &[String]) -> Result<(), String> {
-    let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
-    let out_path = parse_flag(args, "--output").ok_or("missing --output")?;
-    let data = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
-    let sym_len: usize = parse_flag(args, "--symbol-len")
-        .unwrap_or("256")
-        .parse()
-        .map_err(|_| "invalid --symbol-len")?;
-    let enc = RaptorQEncoder::new(&data, sym_len).map_err(|e| e.to_string())?;
+fn read_bounded(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err("input too large".into());
+    }
+    Ok(bytes)
+}
+
+fn encode_frame(mut data: Vec<u8>, symbol_len: u16) -> Result<Vec<u8>, String> {
+    if symbol_len == 0
+        || symbol_len > MAX_SYMBOL_BYTES
+        || data.is_empty()
+        || data.len() > MAX_BLOCK_BYTES
+    {
+        return Err("invalid symbol or block size".into());
+    }
+    let k = data.len().div_ceil(symbol_len as usize);
+    let padded = k * symbol_len as usize;
+    if k > MAX_BLOCK_SYMBOLS as usize || padded > MAX_BLOCK_BYTES {
+        return Err("block too large".into());
+    }
     let hdr = SwfHeader {
         version: SWF1_VERSION,
         mode: FecMode::RaptorQ,
@@ -53,25 +69,62 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
         flags: FLAG_SYSTEMATIC,
         stream_or_sbn: data.len() as u32,
         first_seq_or_esi: 0,
-        window_or_k: enc.k as u16,
-        symbol_len: sym_len as u16,
+        window_or_k: k as u16,
+        symbol_len,
     };
-    let mut out = Vec::with_capacity(HEADER_BYTES + enc.k * sym_len);
-    let mut hbuf = [0u8; HEADER_BYTES];
-    encode_header(&hdr, &mut hbuf);
-    out.extend_from_slice(&hbuf);
-    let mut sym = vec![0u8; sym_len];
-    for esi in 0..(enc.k as u32) {
-        enc.encode_symbol(esi, &mut sym)
-            .map_err(|e| e.to_string())?;
-        out.extend_from_slice(&sym);
+    hdr.validate().map_err(|e| e.to_string())?;
+    let len = data.len();
+    data.resize(HEADER_BYTES + padded + 4, 0);
+    data.copy_within(..len, HEADER_BYTES);
+    encode_header(&hdr, (&mut data[..HEADER_BYTES]).try_into().unwrap());
+    append_frame_crc(&mut data, HEADER_BYTES + padded).map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+fn decode_frame(raw: &[u8]) -> Result<&[u8], String> {
+    let hdr = decode_header(raw).map_err(|e| e.to_string())?;
+    let k = hdr.window_or_k as usize;
+    let sym = hdr.symbol_len as usize;
+    let exact = hdr.stream_or_sbn as usize;
+    let padded = k * sym;
+    if hdr.mode != FecMode::RaptorQ
+        || hdr.pkt_kind != PacketKind::Source
+        || hdr.flags != FLAG_SYSTEMATIC
+        || hdr.first_seq_or_esi != 0
+        || padded > MAX_BLOCK_BYTES
+        || exact.div_ceil(sym) != k
+        || raw.len() != HEADER_BYTES + padded + 4
+    {
+        return Err("invalid SWF1 systematic block".into());
     }
+    let frame = verify_frame_crc(raw).map_err(|e| e.to_string())?;
+    if frame[HEADER_BYTES + exact..].iter().any(|&v| v != 0) {
+        return Err("nonzero block padding".into());
+    }
+    Ok(&frame[HEADER_BYTES..HEADER_BYTES + exact])
+}
+
+fn cmd_encode(args: &[String]) -> Result<(), String> {
+    let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
+    let out_path = parse_flag(args, "--output").ok_or("missing --output")?;
+    let sym: u16 = parse_flag(args, "--symbol-len")
+        .unwrap_or("256")
+        .parse()
+        .map_err(|_| "invalid --symbol-len")?;
+    if !(1..=MAX_SYMBOL_BYTES).contains(&sym) {
+        return Err("invalid --symbol-len".into());
+    }
+    let data = read_bounded(
+        in_path,
+        MAX_BLOCK_BYTES.min(MAX_BLOCK_SYMBOLS as usize * sym as usize),
+    )?;
+    let len = data.len();
+    let out = encode_frame(data, sym)?;
     fs::write(out_path, &out).map_err(|e| format!("write {out_path}: {e}"))?;
     println!(
-        "encoded {} bytes into {} SWF1 bytes ({} symbols)",
-        data.len(),
+        "encoded {len} bytes into {} SWF1 bytes ({} symbols)",
         out.len(),
-        enc.k
+        len.div_ceil(sym as usize)
     );
     Ok(())
 }
@@ -79,29 +132,19 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
 fn cmd_decode(args: &[String]) -> Result<(), String> {
     let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
     let out_path = parse_flag(args, "--output").ok_or("missing --output")?;
-    let raw = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
-    let hdr = decode_header(&raw).map_err(|e| e.to_string())?;
-    let k = hdr.window_or_k as usize;
-    let sym_len = hdr.symbol_len as usize;
-    let exact_len = hdr.stream_or_sbn as usize;
-    let mut dec = RaptorQDecoder::new(k, sym_len).map_err(|e| e.to_string())?;
-    let payload = &raw[HEADER_BYTES..];
-    if payload.len() < k * sym_len {
-        return Err("truncated SWF1 payload".into());
-    }
-    for i in 0..k {
-        dec.push_symbol(i as u32, &payload[i * sym_len..(i + 1) * sym_len])
-            .map_err(|e| e.to_string())?;
-    }
-    let out = dec.decode(exact_len).map_err(|e| e.to_string())?;
-    fs::write(out_path, &out).map_err(|e| format!("write {out_path}: {e}"))?;
+    let raw = read_bounded(in_path, HEADER_BYTES + MAX_BLOCK_BYTES + 4)?;
+    let out = decode_frame(&raw)?;
+    fs::write(out_path, out).map_err(|e| format!("write {out_path}: {e}"))?;
     println!("decoded {} bytes -> {} bytes", raw.len(), out.len());
     Ok(())
 }
 
 fn cmd_info(args: &[String]) -> Result<(), String> {
     let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
-    let raw = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let mut raw = [0; HEADER_BYTES];
+    fs::File::open(in_path)
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(|e| e.to_string())?;
     let hdr = decode_header(&raw).map_err(|e| e.to_string())?;
     if has_flag(args, "--json") {
         println!(
@@ -126,6 +169,9 @@ fn cmd_simulate(args: &[String]) -> Result<(), String> {
         .unwrap_or("0.10")
         .parse()
         .map_err(|_| "invalid --loss")?;
+    if !(0.0..=1.0).contains(&loss) {
+        return Err("expected loss in [0, 1]".into());
+    }
     const W: usize = 32;
     const T: usize = 256;
     let mut enc = TetrysEncoder::<W, T>::new(T).map_err(|e| e.to_string())?;
@@ -156,9 +202,7 @@ fn cmd_simulate(args: &[String]) -> Result<(), String> {
         }
         while dec.pop_in_order(&mut out).is_some() {}
         let (acked, bm_len) = dec.build_feedback_ack(&mut ack_bm);
-        if acked != u32::MAX {
-            enc.apply_feedback_ack(acked, &ack_bm[..bm_len]);
-        }
+        enc.apply_feedback_ack(acked, &ack_bm[..bm_len]);
     }
     if has_flag(args, "--json") {
         println!(
@@ -238,6 +282,78 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_invalid_numeric_inputs() {
+        for loss in ["NaN", "inf", "-0.01", "1.01"] {
+            assert!(cmd_simulate(&["--loss".into(), loss.into()]).is_err());
+        }
+        assert_eq!(
+            cmd_encode(
+                &[
+                    "--input",
+                    "missing",
+                    "--output",
+                    "unused",
+                    "--symbol-len",
+                    "70000"
+                ]
+                .map(String::from)
+            )
+            .unwrap_err(),
+            "invalid --symbol-len"
+        );
+    }
+
+    #[test]
+    fn systematic_frame_requires_crc_and_exact_shape() {
+        let raw = encode_frame(b"abcdefg".to_vec(), 4).unwrap();
+        assert_eq!(decode_frame(&raw).unwrap(), b"abcdefg");
+        assert!(decode_frame(&raw[..raw.len() - 4]).is_err());
+        let mut bad = raw.clone();
+        bad[HEADER_BYTES] ^= 1;
+        assert!(decode_frame(&bad).is_err());
+        bad = raw.clone();
+        bad.push(0);
+        assert!(decode_frame(&bad).is_err());
+        let h = decode_header(&raw).unwrap();
+        for hdr in [
+            SwfHeader {
+                mode: FecMode::SwRlnc,
+                ..h
+            },
+            SwfHeader {
+                pkt_kind: PacketKind::Repair,
+                ..h
+            },
+            SwfHeader {
+                first_seq_or_esi: 1,
+                ..h
+            },
+            SwfHeader { flags: 0, ..h },
+            SwfHeader {
+                stream_or_sbn: 4,
+                ..h
+            },
+            SwfHeader {
+                stream_or_sbn: 9,
+                ..h
+            },
+            SwfHeader {
+                window_or_k: 3,
+                ..h
+            },
+        ] {
+            let mut bad = raw.clone();
+            encode_header(&hdr, (&mut bad[..HEADER_BYTES]).try_into().unwrap());
+            append_frame_crc(&mut bad, raw.len() - 4).unwrap();
+            assert!(decode_frame(&bad).is_err());
         }
     }
 }

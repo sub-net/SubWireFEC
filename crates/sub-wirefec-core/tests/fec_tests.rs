@@ -306,3 +306,134 @@ fn rs_223_32_and_raptorq_fountain_recovery() {
         assert_eq!(out, block, "RaptorQ mismatch for K={k}");
     }
 }
+
+#[test]
+fn rs_pivots_preserve_caller_storage_order() {
+    let rs = RsCodec::new(2, 1).unwrap();
+    let mut first = [0; 2];
+    let mut second = [0; 2];
+    rs.decode_small_into(&[1, 0], &[b"cd", b"ab"], &mut [&mut first, &mut second])
+        .unwrap();
+    assert_eq!((&first, &second), (b"ab", b"cd"));
+}
+
+#[test]
+fn later_pivots_reduce_before_inserting_a_missing_initial_symbol() {
+    let mut enc = TetrysEncoder::<5, 1>::new(1).unwrap();
+    let mut dec = SwRlncDecoder::<5, 1>::new(1).unwrap();
+    for x in [7, 42, 91] {
+        enc.push_source(&[x]).unwrap();
+    }
+    dec.push_source(2, &[91]).unwrap();
+    dec.push_source(1, &[42]).unwrap();
+    let mut buf = [0];
+    assert_eq!(dec.pop_in_order(&mut buf), None);
+    let (first, n, seed) = enc.emit_repair_seeded(9, &mut buf).unwrap();
+    dec.push_repair_seeded(first, n, seed, &buf).unwrap();
+    for (seq, x) in [7, 42, 91].into_iter().enumerate() {
+        assert_eq!(dec.pop_in_order(&mut buf), Some(seq as u32));
+        assert_eq!(buf, [x]);
+    }
+}
+
+#[test]
+fn selective_ack_holes_have_exact_seeded_and_explicit_equations() {
+    for base in [0, u32::MAX - 1] {
+        let mut enc = TetrysEncoder::<5, 1>::with_base_seq(1, base).unwrap();
+        let mut dec = SwRlncDecoder::<5, 1>::with_base_seq(1, base).unwrap();
+        let mut buf = [0];
+        let mut bm = [0];
+        for i in 0..4 {
+            let seq = enc.push_source(&[7 + i]).unwrap();
+            if i % 2 == 1 {
+                dec.push_source(seq, &[7 + i]).unwrap();
+            }
+        }
+        let (ack, _) = dec.build_feedback_ack(&mut bm);
+        assert_eq!((ack, bm), (base.wrapping_sub(1), [0b1010]));
+        enc.apply_feedback_ack(ack, &bm);
+        assert_eq!(enc.window_len(), 4);
+        let mut coeffs = [0; 5];
+        let (first, n) = enc.emit_repair_explicit(19, &mut coeffs, &mut buf).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!((coeffs[1], coeffs[3]), (0, 0));
+        dec.push_repair_explicit(first, &coeffs[..n], &buf).unwrap();
+        let (first, n, seed) = enc.emit_repair_seeded(77, &mut buf).unwrap();
+        assert_eq!((first, n), (base, 1));
+        dec.push_repair_seeded(first, n, seed, &buf).unwrap();
+        for i in 0..4 {
+            assert_eq!(dec.pop_in_order(&mut buf), Some(base.wrapping_add(i)));
+            assert_eq!(buf, [7 + i as u8]);
+        }
+        enc.apply_feedback_ack(dec.base_seq.wrapping_sub(1), &[]);
+        assert_eq!(enc.window_len(), 0);
+    }
+}
+
+#[test]
+fn wrapped_repair_and_ack_survive_ring_reuse() {
+    let mut enc = TetrysEncoder::<3, 1>::with_base_seq(1, u32::MAX).unwrap();
+    let mut dec = SwRlncDecoder::<3, 1>::with_base_seq(1, u32::MAX).unwrap();
+    let mut buf = [0];
+    for x in 1..=16 {
+        let seq = enc.push_source(&[x]).unwrap();
+        if x == 1 {
+            continue;
+        }
+        dec.push_source(seq, &[x]).unwrap();
+        if x == 2 {
+            let (f, n, s) = enc.emit_repair_seeded(42, &mut buf).unwrap();
+            dec.push_repair_seeded(f, n, s, &buf).unwrap();
+            assert_eq!(dec.pop_in_order(&mut buf), Some(u32::MAX));
+            assert_eq!(buf, [1]);
+            enc.apply_feedback_ack(u32::MAX, &[]);
+            assert_eq!(enc.window_len(), 1);
+        }
+        assert_eq!(dec.pop_in_order(&mut buf), Some(seq));
+        assert_eq!(buf, [x]);
+        enc.apply_feedback_ack(seq, &[]);
+    }
+}
+
+#[test]
+fn hostile_serial_numbers_do_bounded_work() {
+    let mut d = SwRlncDecoder::<8, 1>::new(1).unwrap();
+    d.push_repair_seeded(u32::MAX - 1, 4, 0, &[7]).unwrap();
+    assert_eq!(d.active_rank(), 0);
+    assert_eq!(
+        d.push_repair_seeded(i32::MAX as u32, 2, 0, &[0]),
+        Err(FecError::OutOfWindow)
+    );
+    assert!(d.push_repair_seeded(1, usize::MAX, 0, &[0]).is_err());
+    d.push_source(1, &[9]).unwrap();
+    d.push_source(1_000_000_000, &[3]).unwrap();
+    assert_eq!(d.base_seq, 999_999_993);
+    assert_eq!(d.evicted_unsolved, 999_999_992);
+    assert_eq!(d.active_rank(), 1);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn fountain_bounds_repair_floods_and_padding() {
+    use sub_wirefec_core::{RaptorQDecoder, RaptorQEncoder};
+    for len in [0, 9001, 70000, usize::MAX] {
+        assert!(RaptorQEncoder::new(&[1], len).is_err());
+        assert!(RaptorQDecoder::new(1, len).is_err());
+    }
+    assert!(RaptorQDecoder::new(8192, 9000).is_err());
+    let mut dec = RaptorQDecoder::new(2, 2).unwrap();
+    for i in 2..36 {
+        dec.push_symbol(i, &[0; 2]).unwrap();
+    }
+    dec.push_symbol(2, &[0; 2]).unwrap();
+    assert_eq!(
+        dec.push_symbol(u32::MAX, &[0; 2]),
+        Err(FecError::LimitExceeded)
+    );
+    dec.push_symbol(1, b"c\0").unwrap();
+    dec.push_symbol(0, b"ab").unwrap();
+    for len in [0, 2, 5, usize::MAX] {
+        assert!(dec.decode(len).is_err());
+    }
+    assert_eq!(dec.decode(3).unwrap(), b"abc");
+}

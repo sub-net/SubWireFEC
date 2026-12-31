@@ -1,7 +1,7 @@
 //! Zero-allocation elastic sliding-window Tetrys encoder (`RFC 9407` style).
 
 use crate::error::FecError;
-use crate::gf256::{gf256_mul_add_slice, gf_mul};
+use crate::gf256::gf256_mul_add_slice;
 
 /// Fixed-capacity zero-alloc Tetrys sliding-window encoder.
 ///
@@ -21,7 +21,17 @@ pub struct TetrysEncoder<const W: usize, const T: usize> {
 impl<const W: usize, const T: usize> TetrysEncoder<W, T> {
     /// Construct a new empty encoder for symbols of length `symbol_len <= T`.
     pub fn new(symbol_len: usize) -> Result<Self, FecError> {
-        if W == 0 || W > 256 || symbol_len == 0 || symbol_len > T {
+        Self::with_base_seq(symbol_len, 0)
+    }
+
+    /// Start at the same sequence number as the receiver.
+    pub fn with_base_seq(symbol_len: usize, next_seq: u32) -> Result<Self, FecError> {
+        if W == 0
+            || W > crate::MAX_WINDOW_SYMBOLS
+            || symbol_len == 0
+            || symbol_len > T
+            || symbol_len > crate::MAX_SYMBOL_BYTES as usize
+        {
             return Err(FecError::InvalidArgument);
         }
         Ok(Self {
@@ -29,14 +39,14 @@ impl<const W: usize, const T: usize> TetrysEncoder<W, T> {
             active: [false; W],
             symbols: [[0; T]; W],
             symbol_len,
-            next_seq: 0,
+            next_seq,
             head: 0,
             count: 0,
             repair_counter: 1,
         })
     }
 
-    /// Number of unacknowledged symbols currently in the elastic window.
+    /// Span of the elastic window, including selectively acknowledged holes.
     #[inline]
     pub const fn window_len(&self) -> usize {
         self.count
@@ -68,14 +78,44 @@ impl<const W: usize, const T: usize> TetrysEncoder<W, T> {
 
     /// Emit one coded repair symbol over the current elastic window using a deterministic seed.
     ///
-    /// Returns `(first_seq, active_window_len, seed, written_bytes)`.
+    /// Returns `(first_seq, run_len, seed)`. A seed cannot signal holes, so the
+    /// advertised run ends before the first selectively acknowledged slot.
     pub fn emit_repair_seeded(
         &mut self,
         seed: u64,
         out_symbol: &mut [u8],
     ) -> Result<(u32, usize, u64), FecError> {
-        if self.count == 0 {
-            return Err(FecError::WindowFull);
+        let run = (0..self.count)
+            .take_while(|i| self.active[(self.head + i) % W])
+            .count();
+        let (first, seed) = self.emit(seed, out_symbol, run, None)?;
+        Ok((first, run, seed))
+    }
+
+    /// Emit SWF1 coefficient mode 0 over the entire span. Send the first
+    /// returned length bytes of `coeffs` with the symbol, including zeroes.
+    pub fn emit_repair_explicit(
+        &mut self,
+        seed: u64,
+        coeffs: &mut [u8],
+        out_symbol: &mut [u8],
+    ) -> Result<(u32, usize), FecError> {
+        if coeffs.len() < self.count {
+            return Err(FecError::OutputTooSmall);
+        }
+        let (first, _) = self.emit(seed, out_symbol, self.count, Some(coeffs))?;
+        Ok((first, self.count))
+    }
+
+    fn emit(
+        &mut self,
+        seed: u64,
+        out_symbol: &mut [u8],
+        span: usize,
+        mut coeffs: Option<&mut [u8]>,
+    ) -> Result<(u32, u64), FecError> {
+        if span == 0 {
+            return Err(FecError::NotEnoughSymbols);
         }
         if out_symbol.len() < self.symbol_len {
             return Err(FecError::OutputTooSmall);
@@ -92,25 +132,36 @@ impl<const W: usize, const T: usize> TetrysEncoder<W, T> {
 
         let first_seq = self.seqs[self.head];
         let mut rng = use_seed;
-        for i in 0..self.count {
+        for i in 0..span {
             let slot = (self.head + i) % W;
-            let coeff = nonzero_coeff(&mut rng);
+            let coeff = if self.active[slot] {
+                nonzero_coeff(&mut rng)
+            } else {
+                0
+            };
+            if let Some(c) = &mut coeffs {
+                c[i] = coeff;
+            }
             if self.active[slot] {
                 gf256_mul_add_slice(out, coeff, &self.symbols[slot][..self.symbol_len]);
             }
         }
-        Ok((first_seq, self.count, use_seed))
+        Ok((first_seq, use_seed))
     }
 
     /// Apply a receiver `FEEDBACK_ACK` (`acked_seq` inclusive contiguous, plus LSB-first bitmap
     /// for `seq > acked_seq`) and evict acknowledged symbols from the elastic window.
     pub fn apply_feedback_ack(&mut self, acked_seq: u32, bitmap: &[u8]) {
+        // An ACK for an unsent sequence cannot advance this window.
+        if (acked_seq.wrapping_sub(self.next_seq) as i32) >= 0 {
+            return;
+        }
         // First mark any symbols confirmed via the bitmap.
         for i in 0..self.count {
             let slot = (self.head + i) % W;
             let seq = self.seqs[slot];
             let delta = seq.wrapping_sub(acked_seq);
-            if seq <= acked_seq || delta > (i32::MAX as u32) {
+            if delta == 0 || delta > (i32::MAX as u32) {
                 self.active[slot] = false;
             } else {
                 let bit_idx = (delta - 1) as usize;
@@ -150,9 +201,7 @@ impl<const W: usize, const T: usize> TetrysEncoder<W, T> {
                 return Err(FecError::InvalidArgument);
             }
             if c != 0 {
-                for (d, &s) in out.iter_mut().zip(sym.iter()) {
-                    *d ^= gf_mul(c, s);
-                }
+                gf256_mul_add_slice(out, c, sym);
             }
         }
         Ok(())

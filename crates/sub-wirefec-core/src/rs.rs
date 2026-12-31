@@ -1,4 +1,4 @@
-//! Systematic MDS Reed-Solomon codec over `GF(2^8)` (`RFC 5510` / `RFC 6865`).
+//! Systematic MDS Reed-Solomon codec over `GF(2^8)`.
 //!
 //! Uses a Cauchy parity generator matrix (`1 / (x_r ^ y_c)`), guaranteeing every
 //! `k x k` submatrix is invertible for all `k + r <= 255`. Zero-alloc for `k <= 64`.
@@ -127,7 +127,8 @@ impl RsCodec {
             }
             if pivot != col {
                 mat.swap(pivot, col);
-                out_data.swap(pivot, col);
+                let (left, right) = out_data.split_at_mut(pivot);
+                left[col].swap_with_slice(right[0]);
             }
             let pv = mat[col][col];
             if pv != 1 {

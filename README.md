@@ -4,10 +4,28 @@ Strict `#![no_std]` bare-metal forward error correction (FEC) and network-coding
 
 ## Modes
 
-- **Mode 0 (`TETRYS_WINDOW`):** Zero-allocation elastic sliding-window on-the-fly network coding (`RFC 9407` style).
-- **Mode 1 (`SW_RLNC`):** Zero-allocation sliding-window RLNC decoder with banded `GF(2^8)` Gaussian elimination and early-eviction window management.
-- **Mode 2 (`RS_GF256`):** Systematic MDS Reed-Solomon over `GF(2^8)` (`RFC 5510` / `RFC 6865`), zero-alloc for `k <= 64`.
-- **Mode 3 (`RAPTORQ_RFC6330`, `alloc`):** Systematic fountain code with LDPC + HDPC + LT pre-coding and sparse-first inactivation decoding.
+| SWF1 mode | Coding scheme |
+| --- | --- |
+| 0 | Tetrys elastic window encoder |
+| 1 | Sliding-window RLNC decoder with early eviction and GF(256) Gauss–Jordan elimination |
+| 2 | Systematic dense GF(256) fountain with seeded repair rows (`RaptorQ` API, requires `alloc`) |
+| 3, 4 | Cauchy systematic Reed–Solomon over GF(256), with stack decoding for K ≤ 64 |
+
+SWF1 defines its own wire format. The mode names do not imply RFC interoperability.
+Mode 2 omits RFC 6330 precoding. Modes 3 and 4 share a Cauchy matrix and do
+not implement RFC 5510 or 6865 framing.
+
+Window peers start at zero or agree on `with_base_seq` and use wrapping u32
+serial arithmetic within half the sequence space. Seeded repairs stop at the
+first selective ACK hole. Explicit repairs signal holes with zero coefficients
+(SWF1 coefficient mode 0). Size the stack for inline window storage. At W = 256
+and T = 9000 each peer needs over 2 MiB plus construction and call space.
+
+The CLI stores one systematic mode 2 source block with ESI 0, the original
+byte length in the stream field, K zero-padded symbols and a required CRC32C
+trailer. It adds no repair symbols. Symbol size is 1–9000 bytes. The padded
+block is limited to 8192 symbols and 64 MiB. The fountain decoder retains
+at most K + 32 distinct repair ESIs and 64 MiB of repair payload per block.
 
 ## Workspace Crates
 

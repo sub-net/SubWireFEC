@@ -67,9 +67,17 @@ pub fn rs_decode_block(
     Ok(out)
 }
 
+fn validate_simulation(mode: u8, loss_rate: f64) -> Result<(), &'static str> {
+    if mode > 1 || !(0.0..=1.0).contains(&loss_rate) {
+        return Err("expected window mode 0 or 1 and loss rate in [0, 1]");
+    }
+    Ok(())
+}
+
 /// Simulate sliding-window packet loss recovery and return a JSON summary.
 #[wasm_bindgen]
 pub fn simulate_loss_json(mode: u8, loss_rate: f64, seed: u64) -> Result<String, JsValue> {
+    validate_simulation(mode, loss_rate).map_err(JsValue::from_str)?;
     const W: usize = 32;
     const T: usize = 64;
     let mut enc = TetrysEncoder::<W, T>::new(T).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -102,12 +110,19 @@ pub fn simulate_loss_json(mode: u8, loss_rate: f64, seed: u64) -> Result<String,
         }
         while dec.pop_in_order(&mut out).is_some() {}
         let (acked, bm_len) = dec.build_feedback_ack(&mut ack_bm);
-        if acked != u32::MAX {
-            enc.apply_feedback_ack(acked, &ack_bm[..bm_len]);
-        }
+        enc.apply_feedback_ack(acked, &ack_bm[..bm_len]);
     }
     Ok(format!(
         "{{\"mode\":{mode},\"packets\":256,\"dropped\":{dropped},\"delivered\":{},\"evicted_unsolved\":{}}}",
         dec.delivered_count, dec.evicted_unsolved
     ))
+}
+
+#[test]
+fn reject_unsupported_modes_and_nonfinite_or_invalid_rates() {
+    for rate in [f64::NAN, f64::INFINITY, -0.01, 1.1] {
+        assert!(validate_simulation(0, rate).is_err());
+    }
+    assert!(validate_simulation(2, 0.5).is_err());
+    assert!(validate_simulation(1, 1.0).is_ok());
 }

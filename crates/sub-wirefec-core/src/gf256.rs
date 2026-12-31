@@ -69,10 +69,10 @@ pub const fn gf_inv(a: u8) -> u8 {
     TABLES_11D.0[255 - la]
 }
 
-/// Divide `a / b` in `GF(2^8)` (`0x11D`). Caller must ensure `b != 0`.
+/// Divide `a / b` in `GF(2^8)` (`0x11D`). Returns zero for a zero divisor, like `gf_inv(0)`.
 #[inline]
 pub const fn gf_div(a: u8, b: u8) -> u8 {
-    if a == 0 {
+    if a == 0 || b == 0 {
         return 0;
     }
     let la = TABLES_11D.1[a as usize] as usize;
@@ -106,7 +106,7 @@ pub const fn gf256_affine_matrix(coeff: u8) -> u64 {
         while in_bit < 8 {
             let prod = gf_mul(coeff, 1u8 << in_bit);
             if ((prod >> out_bit) & 1) != 0 {
-                row |= 1u8 << (7 - in_bit);
+                row |= 1u8 << in_bit;
             }
             in_bit += 1;
         }
@@ -126,7 +126,7 @@ pub const fn apply_affine_matrix(m: u64, x: u8) -> u8 {
         let mut parity = 0u8;
         let mut in_bit = 0;
         while in_bit < 8 {
-            if ((row >> (7 - in_bit)) & 1) != 0 && ((x >> in_bit) & 1) != 0 {
+            if ((row >> in_bit) & 1) != 0 && ((x >> in_bit) & 1) != 0 {
                 parity ^= 1;
             }
             in_bit += 1;
