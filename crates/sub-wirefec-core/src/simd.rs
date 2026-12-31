@@ -231,7 +231,7 @@ pub(crate) mod x86 {
         );
     }
 
-    #[inline]
+    #[inline(never)]
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let (lo, hi) = &LUTS[c as usize];
@@ -244,19 +244,58 @@ pub(crate) mod x86 {
             )
         };
         let mask = _mm256_set1_epi8(15);
-        rows!(
-            dst,
-            src,
-            c,
-            32,
-            _mm256_loadu_si256,
-            _mm256_storeu_si256,
-            _mm256_xor_si256,
-            |x| _mm256_xor_si256(
-                _mm256_shuffle_epi8(l, _mm256_and_si256(x, mask)),
-                _mm256_shuffle_epi8(h, _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask))
-            )
-        );
+        assert!(src.is_none_or(|s| s.len() >= dst.len()));
+        // One 32-byte AVX2 shuffle step. The 128-byte loop repeats this four
+        // times so the out-of-line kernel keeps a 128 B/iter stride.
+        macro_rules! avx2_step {
+            ($dp:expr, $sp:expr, $off:expr) => {{
+                // SAFETY: each target_feature caller is dispatched above. The
+                // loop bounds both unaligned vectors. The optional source is
+                // disjoint, otherwise the load precedes the in-place store.
+                unsafe {
+                    let d = $dp.add($off);
+                    let x = _mm256_loadu_si256($sp.add($off).cast());
+                    let mut y = _mm256_xor_si256(
+                        _mm256_shuffle_epi8(l, _mm256_and_si256(x, mask)),
+                        _mm256_shuffle_epi8(h, _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask)),
+                    );
+                    if ADD {
+                        y = _mm256_xor_si256(y, _mm256_loadu_si256(d.cast()));
+                    }
+                    _mm256_storeu_si256(d.cast(), y);
+                }
+            }};
+        }
+        let mut i = 0;
+        let dp = dst.as_mut_ptr();
+        if let Some(src) = src {
+            let sp = src.as_ptr();
+            while i + 128 <= dst.len() {
+                avx2_step!(dp, sp, i);
+                avx2_step!(dp, sp, i + 32);
+                avx2_step!(dp, sp, i + 64);
+                avx2_step!(dp, sp, i + 96);
+                i += 128;
+            }
+            while i + 32 <= dst.len() {
+                avx2_step!(dp, sp, i);
+                i += 32;
+            }
+            scalar::<ADD>(&mut dst[i..], c, Some(&src[i..]));
+        } else {
+            while i + 128 <= dst.len() {
+                avx2_step!(dp, dp.cast_const(), i);
+                avx2_step!(dp, dp.cast_const(), i + 32);
+                avx2_step!(dp, dp.cast_const(), i + 64);
+                avx2_step!(dp, dp.cast_const(), i + 96);
+                i += 128;
+            }
+            while i + 32 <= dst.len() {
+                avx2_step!(dp, dp.cast_const(), i);
+                i += 32;
+            }
+            scalar::<ADD>(&mut dst[i..], c, None);
+        }
     }
 
     #[target_feature(enable = "ssse3,sse4.1")]
