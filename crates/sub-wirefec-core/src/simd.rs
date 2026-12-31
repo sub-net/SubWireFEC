@@ -38,6 +38,8 @@ pub(crate) mod x86 {
             if has!("gfni") {
                 if has!("avx512f") && has!("avx512bw") && has!("avx512vl") {
                     gfni512::<ADD>(dst, c, src);
+                } else if has!("avx") {
+                    gfni256::<ADD>(dst, c, src);
                 } else {
                     gfni128::<ADD>(dst, c, src);
                 }
@@ -109,6 +111,21 @@ pub(crate) mod x86 {
             }
             scalar::<ADD>(&mut $dst[i..], $c, $src.map(|s| &s[i..]));
         }};
+    }
+
+    #[target_feature(enable = "gfni,avx")]
+    unsafe fn gfni256<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+        let m = _mm256_set1_epi64x(MATRICES[c as usize] as i64);
+        rows!(
+            dst,
+            src,
+            c,
+            32,
+            _mm256_loadu_si256,
+            _mm256_storeu_si256,
+            _mm256_xor_si256,
+            |x| _mm256_gf2p8affine_epi64_epi8::<0>(x, m)
+        );
     }
 
     #[target_feature(enable = "gfni")]
@@ -243,6 +260,7 @@ pub(crate) mod x86 {
             check!(shuffle128, has!("ssse3") && has!("sse4.1"));
             check!(avx2, has!("avx2"));
             check!(gfni128, has!("gfni"));
+            check!(gfni256, has!("gfni") && has!("avx"));
             check!(
                 gfni512,
                 has!("gfni") && has!("avx512f") && has!("avx512bw") && has!("avx512vl")
