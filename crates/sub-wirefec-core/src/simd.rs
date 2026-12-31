@@ -112,7 +112,7 @@ pub(crate) mod x86 {
     }
 
     #[inline(never)]
-    unsafe fn dispatch_rest<const ADD: bool>(
+    pub(super) unsafe fn dispatch_rest<const ADD: bool>(
         selected: u8,
         dst: &mut [u8],
         c: u8,
@@ -122,11 +122,9 @@ pub(crate) mod x86 {
         // those CPU features and the same slice invariants as `transform`.
         unsafe {
             if selected == K_AVX2 {
-                // AVX2 hosts skip the failed GFNI compares. Short rows stay
-                // on a 128-bit kernel.
-                if dst.len() >= 32 {
-                    avx2::<ADD>(dst, c, src);
-                } else if has!("ssse3") && has!("sse4.1") {
+                // `transform_with` already sent `len >= 32` rows to `avx2`.
+                // This path only sees short AVX2 rows, which stay on 128 bits.
+                if has!("ssse3") && has!("sse4.1") {
                     shuffle128::<ADD>(dst, c, src);
                 } else {
                     sse2::<ADD>(dst, c, src);
@@ -143,8 +141,9 @@ pub(crate) mod x86 {
         }
     }
 
+    #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
-    unsafe fn gfni512<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    pub(super) unsafe fn gfni512<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let matrix = _mm512_set1_epi64(MATRICES[c as usize] as i64);
         assert!(src.is_none_or(|s| s.len() >= dst.len()));
         // SAFETY: dispatch established AVX-512F/BW/VL and GFNI. For each
@@ -232,9 +231,9 @@ pub(crate) mod x86 {
         );
     }
 
-    #[cold]
+    #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    pub(super) unsafe fn avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let (lo, hi) = &LUTS[c as usize];
         // SAFETY: AVX2 checked by dispatch. Read-only 16-byte tables are
         // separate from the destination and loadu has no alignment requirement.
@@ -261,7 +260,7 @@ pub(crate) mod x86 {
     }
 
     #[target_feature(enable = "ssse3,sse4.1")]
-    unsafe fn shuffle128<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    pub(super) unsafe fn shuffle128<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         let (lo, hi) = &LUTS[c as usize];
         // SAFETY: SSSE3/SSE4.1 checked by dispatch. Both read-only tables are
         // 16 bytes, disjoint from dst and loaded without alignment requirements.
@@ -288,7 +287,7 @@ pub(crate) mod x86 {
     }
 
     #[target_feature(enable = "sse2")]
-    unsafe fn sse2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    pub(super) unsafe fn sse2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
         // Without PSHUFB, multiply 16 lanes by repeated doubling modulo 0x11d.
         let zero = _mm_setzero_si128();
         let poly = _mm_set1_epi8(0x1d);
@@ -362,6 +361,58 @@ pub(crate) mod x86 {
 #[inline(always)]
 pub(crate) fn kernel_id() -> u8 {
     x86::kernel()
+}
+
+/// Detected GFNI 512-bit kernel. Codec loops specialize on this ID once.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) const KERNEL_GFNI512: u8 = 1;
+/// Detected AVX2 shuffle kernel. Codec loops specialize on this ID once.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) const KERNEL_AVX2: u8 = 4;
+
+/// Apply the GFNI 512-bit kernel. The caller must have selected `KERNEL_GFNI512`.
+///
+/// # Safety
+///
+/// The CPU must support AVX-512F/BW/VL and GFNI. Slices must match `gfni512`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn rows_gfni512<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    // SAFETY: the caller selected the GFNI 512-bit kernel and holds the same
+    // slice invariants as `transform`.
+    unsafe { x86::gfni512::<ADD>(dst, c, src) }
+}
+
+/// Apply the AVX2 kernel. The caller must have selected `KERNEL_AVX2` and `len >= 32`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2. Slices must match `avx2`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn rows_avx2<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    // SAFETY: the caller selected AVX2, `dst.len() >= 32`, and holds the same
+    // slice invariants as `transform`.
+    unsafe { x86::avx2::<ADD>(dst, c, src) }
+}
+
+/// Apply the 128-bit kernel used by short AVX2 rows.
+///
+/// # Safety
+///
+/// The CPU must support AVX2. `dst.len() < 32`. Slices must match `transform`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn rows_avx2_short<const ADD: bool>(dst: &mut [u8], c: u8, src: Option<&[u8]>) {
+    // SAFETY: the caller selected AVX2 and holds the same slice invariants as
+    // `transform`. Short rows stay on SSSE3/SSE4.1 or SSE2.
+    unsafe {
+        if x86::has!("ssse3") && x86::has!("sse4.1") {
+            x86::shuffle128::<ADD>(dst, c, src);
+        } else {
+            x86::sse2::<ADD>(dst, c, src);
+        }
+    }
 }
 
 /// Host kernel ID resolved once per codec call.

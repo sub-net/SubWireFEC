@@ -5,7 +5,7 @@
 
 use crate::error::FecError;
 use crate::format::MAX_RS_SHARDS;
-use crate::gf256::{gf_div, gf_inv, SliceKernel};
+use crate::gf256::{gf_div, gf_inv, GenericOps, RowOps};
 
 /// Maximum stack-only `k` for zero-alloc [`RsCodec::decode_small_into`].
 pub const MAX_STACK_K: usize = 64;
@@ -57,13 +57,7 @@ impl RsCodec {
         if data.iter().any(|s| s.len() != sym_len) || parity.iter().any(|s| s.len() != sym_len) {
             return Err(FecError::InvalidArgument);
         }
-        let kernel = SliceKernel::detect();
-        for (p, pbuf) in parity.iter_mut().enumerate() {
-            kernel.mul_slice(pbuf, self.parity_coeff(p, 0), data[0]);
-            for (c, dbuf) in data.iter().enumerate().skip(1) {
-                kernel.mul_add_slice(pbuf, self.parity_coeff(p, c), dbuf);
-            }
-        }
+        dispatch_encode_into(self, data, parity);
         Ok(())
     }
 
@@ -159,6 +153,43 @@ impl RsCodec {
     }
 }
 
+fn dispatch_encode_into(codec: &RsCodec, data: &[&[u8]], parity: &mut [&mut [u8]]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        match crate::simd::kernel_id() {
+            crate::simd::KERNEL_GFNI512 => {
+                // SAFETY: detection selected the GFNI 512-bit kernel.
+                unsafe {
+                    gfni512::encode_into_with(codec, data, parity);
+                }
+                return;
+            }
+            crate::simd::KERNEL_AVX2 => {
+                encode_into_with(codec, data, parity, crate::gf256::Avx2Ops);
+                return;
+            }
+            _ => {}
+        }
+    }
+    encode_into_with(codec, data, parity, GenericOps::detect());
+}
+
+#[inline(always)]
+fn encode_into_rows<O: RowOps>(codec: &RsCodec, data: &[&[u8]], parity: &mut [&mut [u8]], ops: O) {
+    for (p, pbuf) in parity.iter_mut().enumerate() {
+        ops.mul(pbuf, codec.parity_coeff(p, 0), data[0]);
+        for (c, dbuf) in data.iter().enumerate().skip(1) {
+            ops.mul_add(pbuf, codec.parity_coeff(p, c), dbuf);
+        }
+    }
+}
+
+/// Specialized RS encode. AVX2 and generic hosts monomorphize this function.
+#[inline(never)]
+fn encode_into_with<O: RowOps>(codec: &RsCodec, data: &[&[u8]], parity: &mut [&mut [u8]], ops: O) {
+    encode_into_rows(codec, data, parity, ops);
+}
+
 /// Gauss-Jordan on stack or heap rows. The caller owns the payload buffers,
 /// so pivot swaps must exchange bytes without permuting the output references.
 fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
@@ -166,7 +197,37 @@ fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
     rhs: &mut [D],
     k: usize,
 ) -> Result<(), FecError> {
-    let kernel = SliceKernel::detect();
+    dispatch_solve(mat, rhs, k)
+}
+
+fn dispatch_solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
+    mat: &mut [M],
+    rhs: &mut [D],
+    k: usize,
+) -> Result<(), FecError> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        match crate::simd::kernel_id() {
+            crate::simd::KERNEL_GFNI512 => {
+                // SAFETY: detection selected the GFNI 512-bit kernel.
+                return unsafe { gfni512::solve_with(mat, rhs, k) };
+            }
+            crate::simd::KERNEL_AVX2 => {
+                return solve_with(mat, rhs, k, crate::gf256::Avx2Ops);
+            }
+            _ => {}
+        }
+    }
+    solve_with(mat, rhs, k, GenericOps::detect())
+}
+
+#[inline(always)]
+fn solve_rows<M: AsMut<[u8]>, D: AsMut<[u8]>, O: RowOps>(
+    mat: &mut [M],
+    rhs: &mut [D],
+    k: usize,
+    ops: O,
+) -> Result<(), FecError> {
     for col in 0..k {
         let pivot = (col..mat.len())
             .find(|&r| mat[r].as_mut()[col] != 0)
@@ -183,8 +244,8 @@ fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
         let (data, below) = rest.split_first_mut().unwrap();
         let data = data.as_mut();
         let inv = gf_inv(pivot[0]);
-        kernel.scale(pivot, inv);
-        kernel.scale(data, inv);
+        ops.scale(pivot, inv);
+        ops.scale(data, inv);
         for (row, dst) in top
             .iter_mut()
             .chain(bottom)
@@ -193,10 +254,58 @@ fn solve<M: AsMut<[u8]>, D: AsMut<[u8]>>(
             let row = &mut row.as_mut()[col..k];
             let factor = row[0];
             if factor != 0 {
-                kernel.mul_add_slice(row, factor, pivot);
-                kernel.mul_add_slice(dst.as_mut(), factor, data);
+                ops.mul_add(row, factor, pivot);
+                ops.mul_add(dst.as_mut(), factor, data);
             }
         }
     }
     Ok(())
+}
+
+/// Specialized RS decode. AVX2 and generic hosts monomorphize this function.
+#[inline(never)]
+fn solve_with<M: AsMut<[u8]>, D: AsMut<[u8]>, O: RowOps>(
+    mat: &mut [M],
+    rhs: &mut [D],
+    k: usize,
+    ops: O,
+) -> Result<(), FecError> {
+    solve_rows(mat, rhs, k, ops)
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+mod gfni512 {
+    use super::{encode_into_rows, solve_rows, RsCodec};
+    use crate::error::FecError;
+    use crate::gf256::Gfni512Ops;
+
+    /// Specialized RS encode for the GFNI 512-bit kernel.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX-512F/BW/VL and GFNI.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+    pub(super) unsafe fn encode_into_with(
+        codec: &RsCodec,
+        data: &[&[u8]],
+        parity: &mut [&mut [u8]],
+    ) {
+        encode_into_rows(codec, data, parity, Gfni512Ops);
+    }
+
+    /// Specialized RS decode for the GFNI 512-bit kernel.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX-512F/BW/VL and GFNI.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+    pub(super) unsafe fn solve_with<M: AsMut<[u8]>, D: AsMut<[u8]>>(
+        mat: &mut [M],
+        rhs: &mut [D],
+        k: usize,
+    ) -> Result<(), FecError> {
+        solve_rows(mat, rhs, k, Gfni512Ops)
+    }
 }

@@ -198,6 +198,138 @@ fn transform<const ADD: bool>(dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
     scalar::<ADD>(dst, coeff, src);
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Row kernels specialized once per codec call.
+///
+/// `Gfni512Ops` and `Avx2Ops` keep the other ISA out of the hot loop.
+/// `GenericOps` covers every remaining host.
+pub(crate) trait RowOps: Copy + sealed::Sealed {
+    fn mul_add(&self, dst: &mut [u8], coeff: u8, src: &[u8]) {
+        let n = dst.len().min(src.len());
+        self.apply::<true>(&mut dst[..n], coeff, Some(&src[..n]));
+    }
+
+    fn mul(&self, dst: &mut [u8], coeff: u8, src: &[u8]) {
+        let n = dst.len().min(src.len());
+        self.apply::<false>(&mut dst[..n], coeff, Some(&src[..n]));
+    }
+
+    fn scale(&self, dst: &mut [u8], coeff: u8) {
+        if coeff != 1 {
+            self.apply::<false>(dst, coeff, None);
+        }
+    }
+
+    fn apply<const ADD: bool>(&self, dst: &mut [u8], coeff: u8, src: Option<&[u8]>);
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+fn coeff_shortcut<const ADD: bool>(dst: &mut [u8], coeff: u8, src: Option<&[u8]>) -> bool {
+    if coeff == 0 {
+        if !ADD {
+            dst.fill(0);
+        }
+        return true;
+    }
+    if coeff == 1 {
+        if let Some(src) = src {
+            if ADD {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d ^= s;
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// GFNI 512-bit rows. Construct only when `kernel_id == KERNEL_GFNI512`.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Gfni512Ops;
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+impl sealed::Sealed for Gfni512Ops {}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+impl RowOps for Gfni512Ops {
+    #[inline(always)]
+    fn apply<const ADD: bool>(&self, dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
+        if coeff_shortcut::<ADD>(dst, coeff, src) {
+            return;
+        }
+        if dst.len() >= 16 {
+            // SAFETY: dispatch constructed `Gfni512Ops` only for the GFNI
+            // 512-bit kernel. Slice lengths match the public mul helpers.
+            unsafe {
+                crate::simd::rows_gfni512::<ADD>(dst, coeff, src);
+            }
+            return;
+        }
+        scalar::<ADD>(dst, coeff, src);
+    }
+}
+
+/// AVX2 shuffle rows. Construct only when `kernel_id == KERNEL_AVX2`.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Avx2Ops;
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+impl sealed::Sealed for Avx2Ops {}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+impl RowOps for Avx2Ops {
+    #[inline(always)]
+    fn apply<const ADD: bool>(&self, dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
+        if coeff_shortcut::<ADD>(dst, coeff, src) {
+            return;
+        }
+        if dst.len() >= 32 {
+            // SAFETY: dispatch constructed `Avx2Ops` only for the AVX2 kernel.
+            unsafe {
+                crate::simd::rows_avx2::<ADD>(dst, coeff, src);
+            }
+            return;
+        }
+        if dst.len() >= 16 {
+            // SAFETY: same AVX2 host. Short rows use the 128-bit kernel.
+            unsafe {
+                crate::simd::rows_avx2_short::<ADD>(dst, coeff, src);
+            }
+            return;
+        }
+        scalar::<ADD>(dst, coeff, src);
+    }
+}
+
+/// Remaining hosts, including non-x86 SIMD and scalar builds.
+#[derive(Clone, Copy)]
+pub(crate) struct GenericOps(SliceKernel);
+
+impl GenericOps {
+    #[inline]
+    pub(crate) fn detect() -> Self {
+        Self(SliceKernel::detect())
+    }
+}
+
+impl sealed::Sealed for GenericOps {}
+
+impl RowOps for GenericOps {
+    #[inline(always)]
+    fn apply<const ADD: bool>(&self, dst: &mut [u8], coeff: u8, src: Option<&[u8]>) {
+        self.0.apply::<ADD>(dst, coeff, src);
+    }
+}
+
 /// Host kernel resolved once for a codec call, then reused by every row.
 #[derive(Clone, Copy)]
 pub(crate) struct SliceKernel {
@@ -217,25 +349,6 @@ impl SliceKernel {
         #[cfg(not(feature = "simd"))]
         {
             Self {}
-        }
-    }
-
-    #[inline]
-    pub(crate) fn mul_add_slice(self, dst: &mut [u8], coeff: u8, src: &[u8]) {
-        let n = dst.len().min(src.len());
-        self.apply::<true>(&mut dst[..n], coeff, Some(&src[..n]));
-    }
-
-    #[inline]
-    pub(crate) fn mul_slice(self, dst: &mut [u8], coeff: u8, src: &[u8]) {
-        let n = dst.len().min(src.len());
-        self.apply::<false>(&mut dst[..n], coeff, Some(&src[..n]));
-    }
-
-    #[inline]
-    pub(crate) fn scale(self, dst: &mut [u8], coeff: u8) {
-        if coeff != 1 {
-            self.apply::<false>(dst, coeff, None);
         }
     }
 
