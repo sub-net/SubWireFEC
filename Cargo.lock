@@ -40,25 +40,25 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sub-wirefec-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-wirefec-core",
 ]
 
 [[package]]
 name = "sub-wirefec-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "sub-wirefec-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-wirefec-core",
 ]
 
 [[package]]
 name = "sub-wirefec-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-wirefec-core",
  "wasm-bindgen",
