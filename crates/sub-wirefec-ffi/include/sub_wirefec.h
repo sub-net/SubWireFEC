@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define SUB_WIREFEC_VERSION_STRING "0.3.0"
+#define SUB_WIREFEC_VERSION_STRING "0.3.1"
 
 #define SUB_WIREFEC_OK 0
 #define SUB_WIREFEC_ERR_NULL 1
