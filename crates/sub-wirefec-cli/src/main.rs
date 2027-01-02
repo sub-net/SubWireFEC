@@ -1,11 +1,61 @@
 //! Command-line tool for `SubWireFEC` (`encode`, `decode`, `simulate`, `info`, `bench`).
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::hint::black_box;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_SIMULATE_PACKETS: u32 = 1_000_000;
+
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest = Path::new(path);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .ok_or_else(|| format!("invalid output path: {path}"))?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_path = None;
+    let mut file = None;
+    for attempt in 0..16u32 {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{pid}.{nanos}.{attempt}.tmp"));
+        let candidate = parent.join(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp file for {path}: {e}")),
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| format!("could not create unique temp file for {path}"))?;
+    let mut f = file.ok_or_else(|| format!("could not open temp file for {path}"))?;
+    let io_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = io_res.and_then(|()| fs::rename(&tmp, dest)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {path}: {e}"));
+    }
+    Ok(())
+}
 
 use sub_wirefec_core::{
     append_frame_crc, decode_header, encode_header, gf256_mul_add_slice, verify_frame_crc, FecMode,
@@ -121,7 +171,7 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
     )?;
     let len = data.len();
     let out = encode_frame(data, sym)?;
-    fs::write(out_path, &out).map_err(|e| format!("write {out_path}: {e}"))?;
+    write_atomic(out_path, &out)?;
     println!(
         "encoded {len} bytes into {} SWF1 bytes ({} symbols)",
         out.len(),
@@ -135,7 +185,7 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
     let out_path = parse_flag(args, "--output").ok_or("missing --output")?;
     let raw = read_bounded(in_path, HEADER_BYTES + MAX_BLOCK_BYTES + 4)?;
     let out = decode_frame(&raw)?;
-    fs::write(out_path, out).map_err(|e| format!("write {out_path}: {e}"))?;
+    write_atomic(out_path, out)?;
     println!("decoded {} bytes -> {} bytes", raw.len(), out.len());
     Ok(())
 }
@@ -166,6 +216,9 @@ fn cmd_simulate(args: &[String]) -> Result<(), String> {
         .unwrap_or("1000")
         .parse()
         .map_err(|_| "invalid --packets")?;
+    if n_pkts > MAX_SIMULATE_PACKETS {
+        return Err(format!("--packets must be <= {MAX_SIMULATE_PACKETS}"));
+    }
     let loss: f64 = parse_flag(args, "--loss")
         .unwrap_or("0.10")
         .parse()
